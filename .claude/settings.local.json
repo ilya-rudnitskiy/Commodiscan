@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python3.11 -m venv venv)",
+      "Bash(python3 -m venv venv)",
+      "Bash(command -v python3.11 pyenv)",
+      "Read(//usr/local/bin/**)"
+    ]
+  }
+}

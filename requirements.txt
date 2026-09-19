@@ -1,0 +1,8 @@
+requests
+beautifulsoup4
+apscheduler
+yfinance
+newsapi-python
+python-dotenv
+ib_insync
+pytest
