@@ -1,9 +1,20 @@
 import json
 import sqlite3
-from datetime import datetime, timezone
+import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-DB_PATH = Path(__file__).parent / "commodiscan.db"
+sys.path.append(str(Path(__file__).resolve().parent.parent))
+
+import config
+
+# Paper trading gets its own database, so simulated positions and results can never
+# be mixed with (or sold against) the ones held at the broker.
+DB_NAMES = {
+    config.SIMULATION: "commodiscan.db",
+    config.PAPER: "commodiscan_paper.db",
+}
+DB_PATH = Path(__file__).parent / DB_NAMES[config.BROKER_MODE]
 
 
 def get_connection():
@@ -97,6 +108,23 @@ def init_db():
                 reasoning TEXT NOT NULL,
                 key_factors TEXT NOT NULL,
                 generated_at DATETIME NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS trades (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                commodity TEXT NOT NULL,
+                etf_ticker TEXT NOT NULL,
+                quantity REAL NOT NULL,
+                entry_price REAL NOT NULL,
+                exit_price REAL NOT NULL,
+                pnl_usd REAL NOT NULL,
+                pnl_pct REAL NOT NULL,
+                exit_reason TEXT NOT NULL,
+                opened_at DATETIME NOT NULL,
+                closed_at DATETIME NOT NULL
             )
             """
         )
@@ -212,9 +240,50 @@ def insert_position(commodity, etf_ticker, entry_price, current_price, quantity,
             raise ValueError(f"A position for {commodity} is already open")
 
 
-def delete_position(commodity):
+def record_exit(position, quantity, exit_price, exit_reason, closed_at):
+    """Log the trade, shrink or remove the position and credit the cash, all or nothing."""
+    entry_price = position["entry_price"]
+    pnl_usd = (exit_price - entry_price) * quantity
+    pnl_pct = (exit_price / entry_price - 1) * 100 if entry_price else 0.0
+    remaining = position["quantity"] - quantity
+
     with get_connection() as conn:
-        conn.execute("DELETE FROM positions WHERE commodity = ?", (commodity,))
+        conn.execute(
+            """
+            INSERT INTO trades
+                (commodity, etf_ticker, quantity, entry_price, exit_price, pnl_usd, pnl_pct,
+                 exit_reason, opened_at, closed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                position["commodity"],
+                position["etf_ticker"],
+                quantity,
+                entry_price,
+                exit_price,
+                pnl_usd,
+                pnl_pct,
+                exit_reason,
+                position["opened_at"],
+                closed_at,
+            ),
+        )
+        if remaining > 0:
+            conn.execute(
+                "UPDATE positions SET quantity = ? WHERE id = ?", (remaining, position["id"])
+            )
+        else:
+            conn.execute("DELETE FROM positions WHERE id = ?", (position["id"],))
+        conn.execute(
+            "UPDATE portfolio SET cash_balance = cash_balance + ? WHERE id = 1",
+            (exit_price * quantity,),
+        )
+
+
+def get_trades():
+    with get_connection() as conn:
+        rows = conn.execute("SELECT * FROM trades ORDER BY closed_at, id").fetchall()
+        return [dict(row) for row in rows]
 
 
 def update_position_current_price(commodity, current_price):
@@ -273,24 +342,34 @@ def insert_signal(signal):
         return cursor.lastrowid
 
 
-def headline_exists(url):
+def headline_exists(url, commodity, headline):
+    """True if the URL is stored, or the same (syndicated) headline is for this commodity."""
     with get_connection() as conn:
         row = conn.execute(
-            "SELECT 1 FROM headlines WHERE url = ? LIMIT 1", (url,)
+            """
+            SELECT 1 FROM headlines
+            WHERE url = ? OR (commodity = ? AND headline = ?)
+            LIMIT 1
+            """,
+            (url, commodity, headline),
         ).fetchone()
         return row is not None
 
 
-def get_last_headlines(commodity, n=10):
+def get_last_headlines(commodity, n=10, max_age_hours=None):
+    cutoff = ""
+    if max_age_hours is not None:
+        oldest = datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
+        cutoff = oldest.strftime("%Y-%m-%dT%H:%M:%SZ")
     with get_connection() as conn:
         rows = conn.execute(
             """
             SELECT * FROM headlines
-            WHERE commodity = ?
+            WHERE commodity = ? AND COALESCE(published_at, '') >= ?
             ORDER BY published_at DESC
             LIMIT ?
             """,
-            (commodity, n),
+            (commodity, cutoff, n),
         ).fetchall()
         return [dict(row) for row in rows]
 

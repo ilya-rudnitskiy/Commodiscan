@@ -4,14 +4,17 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from apscheduler.executors.pool import ThreadPoolExecutor
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
+import config
 from broker.ibkr_bridge import IBKRBridge
 from llm.analyser import analyse_commodity
-from scrapers.news_scraper import main as run_news_scraper
+from scrapers.gdelt_scraper import main as run_gdelt_scraper
+from scrapers.news_scraper import main as run_newsapi_scraper
 from scrapers.price_fetcher import TICKERS
 from scrapers.price_fetcher import main as run_price_fetcher
 from signals.approval import present_and_approve_signals
@@ -22,6 +25,8 @@ from signals.signal_generator import generate_signals
 EASTERN = ZoneInfo("America/New_York")
 WINDOW_START = (9, 15)
 WINDOW_END = (16, 30)
+MARKET_OPEN = (9, 30)
+MARKET_CLOSE = (15, 59)  # last minute of the session
 
 logging.basicConfig(
     level=logging.INFO,
@@ -31,17 +36,31 @@ logging.basicConfig(
 logger = logging.getLogger("commodiscan.scheduler")
 
 
-def within_trading_window():
+def _within(start, end):
     now = datetime.now(EASTERN)
-    if now.weekday() > 4:
-        return False
-    start = now.replace(
-        hour=WINDOW_START[0], minute=WINDOW_START[1], second=0, microsecond=0
-    )
-    end = now.replace(
-        hour=WINDOW_END[0], minute=WINDOW_END[1], second=0, microsecond=0
-    )
-    return start <= now <= end
+    return now.weekday() <= 4 and start <= (now.hour, now.minute) <= end
+
+
+def within_trading_window():
+    return _within(WINDOW_START, WINDOW_END)
+
+
+def market_is_open():
+    """Regular ETF hours. Exchange holidays are not checked."""
+    return _within(MARKET_OPEN, MARKET_CLOSE)
+
+
+def run_news_scraper():
+    """Run both news sources; fail only if neither of them worked."""
+    failures = []
+    for name, scraper in (("GDELT", run_gdelt_scraper), ("NewsAPI", run_newsapi_scraper)):
+        try:
+            scraper()
+        except (Exception, SystemExit) as e:
+            logger.warning(f"{name} scraper failed: {e}")
+            failures.append(name)
+    if len(failures) == 2:
+        raise RuntimeError("both news sources failed")
 
 
 def run_job(name, func, enforce_window=True):
@@ -82,12 +101,20 @@ def run_sentiment_job():
 
 
 def generate_and_approve_signals():
+    if not market_is_open():
+        logger.info("Market closed; not generating signals.")
+        return
+
     signals = generate_signals()
     if not signals:
         logger.info("No valid signals generated this cycle.")
         return
 
-    summary = present_and_approve_signals(signals)
+    if not config.AUTO_APPROVE:
+        logger.info(f"AUTO_APPROVE is off: {len(signals)} signal(s) recorded, not traded.")
+        return
+
+    summary = present_and_approve_signals(signals, auto_approve=True)
     logger.info(
         f"Signal approval summary: {summary['approved_count']} approved, "
         f"{summary['rejected_count']} rejected, "
@@ -100,6 +127,10 @@ def run_signal_job():
 
 
 def monitor_positions():
+    if not market_is_open():
+        logger.info("Market closed; not checking exits.")
+        return
+
     exited = check_exit_conditions()
     if exited:
         details = ", ".join(f"{e['commodity']} ({e['reason']})" for e in exited)
@@ -117,15 +148,18 @@ def run_startup_checks():
     print("CommodiScan Scheduler — Startup Checks")
     print("=" * 64)
 
-    bridge = IBKRBridge(simulation_mode=False)
-    if bridge.connect():
-        print("IBKR TWS connection: OK")
-        bridge.disconnect()
-    else:
-        print(
-            "WARNING: Could not connect to IBKR TWS. Live order placement will not be "
-            "available until TWS (paper trading, port 7497) is running and reachable."
-        )
+    print(f"Broker mode:   {config.BROKER_MODE}")
+    print(f"Auto-approve:  {'on' if config.AUTO_APPROVE else 'off (signals recorded only)'}")
+    if config.BROKER_MODE == config.PAPER:
+        bridge = IBKRBridge()
+        if bridge.connect():
+            print("IBKR TWS connection: OK")
+            bridge.disconnect()
+        else:
+            print(
+                "WARNING: Could not connect to IBKR TWS. No orders can be placed until "
+                "TWS (paper trading, port 7497) is running and reachable."
+            )
 
     print()
     state = get_portfolio_state()
@@ -153,7 +187,13 @@ def main():
     run_job("News scraper", run_news_scraper, enforce_window=False)
     run_job("Price fetcher", run_price_fetcher, enforce_window=False)
 
-    scheduler = BlockingScheduler(timezone=EASTERN)
+    # One worker, so jobs never touch the portfolio or the TWS connection at the same
+    # time. Jobs may then queue behind a slow one, hence the generous grace time.
+    scheduler = BlockingScheduler(
+        timezone=EASTERN,
+        executors={"default": ThreadPoolExecutor(1)},
+        job_defaults={"misfire_grace_time": 600, "coalesce": True},
+    )
 
     scheduler.add_job(
         run_news_job,

@@ -1,26 +1,34 @@
 # CommodiScan
 
-CommodiScan is a local commodities trading signal system. It runs entirely on your own machine — no data or news gets sent to an external LLM. **Phase 1** (this codebase) is the data ingestion layer: it collects commodity prices and related news headlines and stores them in a local SQLite database. Later phases will use that data to generate trading signals with a locally-run LLM.
+CommodiScan is a local commodities paper-trading system. It collects prices and news headlines, scores the headlines with an LLM running on your own machine (Gemma via Ollama), and turns bullish scores into sized, risk-limited trades in commodity ETFs. Trades are either simulated or sent to an Interactive Brokers **paper** account. It never trades real money.
+
+How a trade happens:
+
+1. Headlines (GDELT, plus NewsAPI if you have a key) and prices are stored in SQLite.
+2. The LLM rates each commodity bullish, bearish or neutral, with a confidence score.
+3. Bullish scores above 0.60 become buy signals, sized by half-Kelly and capped at 15% per commodity and 60% in total. The system is **long-only**: bearish means staying out.
+4. Positions close automatically at a 5% loss or an 8% gain, and every closed trade is recorded.
 
 ## What it tracks
 
 | Commodity | Ticker |
 |---|---|
 | WTI Crude Oil | `CL=F` |
-| Brent Crude Oil | `BZ=F` |
 | Natural Gas | `NG=F` |
 | Gold | `GC=F` |
 | Copper | `HG=F` |
 
-Prices come from Yahoo Finance (via `yfinance`). News headlines come from [NewsAPI](https://newsapi.org/), one search per commodity.
+Prices come from Yahoo Finance (via `yfinance`). News headlines come from [GDELT](https://www.gdeltproject.org/) (free, no key) and, optionally, [NewsAPI](https://newsapi.org/), whose free plan delays articles by 24 hours. Trades use the ETFs USO, UNG, GLD and COPX.
 
 ## Prerequisites
 
 - Python 3.11 or newer (any modern Python 3 should work)
-- A free NewsAPI account (see below)
+- [Ollama](https://ollama.com/) with the model installed: `ollama pull gemma4:e4b`
+- Optional: a free NewsAPI account (see below)
+- Optional: IBKR Trader Workstation, logged in to a paper account
 - macOS/Linux/Windows terminal access
 
-## 1. Get a free NewsAPI key
+## 1. Get a free NewsAPI key (optional)
 
 1. Go to [newsapi.org/register](https://newsapi.org/register) and sign up — it's free, no credit card required.
 2. Once logged in, your API key is shown on your account page.
@@ -83,45 +91,71 @@ You should see each commodity's price printed, followed by a summary like `4 pri
 **Fetch news headlines:**
 
 ```bash
-python scrapers/news_scraper.py
+python scrapers/gdelt_scraper.py
+python scrapers/news_scraper.py    # only with a NewsAPI key
 ```
 
 You should see a summary of how many new headlines were added per commodity. Running it again immediately should add 0 new headlines, since duplicates (by URL) are skipped.
 
 ## 5. Run it continuously
 
-The scheduler automates both jobs so you don't have to run them by hand:
+The scheduler automates everything so you don't have to run them by hand:
 
 ```bash
 python scheduler/main.py
 ```
 
-When it starts, it immediately runs both the news scraper and price fetcher once. After that, it keeps running in the background of your terminal, following this schedule (all times US Eastern, Monday–Friday only):
+When it starts, it immediately runs the news scrapers and price fetcher once. After that, it keeps running in the background of your terminal, following this schedule (all times US Eastern, Monday–Friday only):
 
 - **Prices** — every 15 minutes, between 09:15 and 16:30 ET
-- **News** — every 30 minutes, between 09:15 and 16:30 ET
+- **News**, then **sentiment** — every 30 minutes, between 09:15 and 16:30 ET
+- **Signals and trades** — every 30 minutes, 09:30 to 16:00 ET
+- **Stop-loss / take-profit** — every 10 minutes, 09:30 to 16:00 ET
 
-This matches the hours markets are actively trading, so no data collection happens overnight or on weekends. Leave the terminal window open while it runs — you'll see a log line every time a job starts and whether it succeeded or failed. Press `Ctrl+C` to stop it.
+Exchange holidays are not checked. No data collection happens overnight or on weekends. Leave the terminal window open while it runs — you'll see a log line every time a job starts and whether it succeeded or failed. Press `Ctrl+C` to stop it.
+
+The scheduler never asks for approval. Set `AUTO_APPROVE=false` in `.env` to record signals without trading them. To run the pipeline once and approve each trade by hand, use `python run_pipeline.py`.
+
+## 6. See the results
+
+```bash
+python signals/performance.py
+```
+
+This lists every closed trade, the win rate and the P&L, before commissions.
+
+## 7. Paper trading through IBKR
+
+1. Start TWS, log in to your **paper** account, and enable the API on port 7497 (Global Configuration > API > Settings, with "Read-Only API" off).
+2. Set `BROKER_MODE=paper` in `.env` and restart the scheduler.
+
+Paper trading uses its own database (`data/commodiscan_paper.db`), separate from simulation. The system refuses to trade if the account is not a paper account, or if TWS holds a different number of shares than it expects. Orders that do not fill within 30 seconds are cancelled. Prices are 15 minutes delayed unless you have a market data subscription, so stops trigger late.
+
+## Tests
+
+```bash
+python -m pytest tests
+```
+
+Broker tests run against a small fake TWS server, so they need no IBKR account.
 
 ## Project structure
 
 ```
 commodiscan/
-├── data/
-│   └── database.py       # SQLite schema + insert/query helpers
-├── scrapers/
-│   ├── news_scraper.py   # Pulls headlines from NewsAPI
-│   └── price_fetcher.py  # Pulls prices from yfinance
-├── scheduler/
-│   └── main.py           # Runs both scrapers on a schedule
-├── tests/
-├── requirements.txt
-├── .env.example
-└── .env                  # Your local secrets (not committed)
+├── config.py          # Settings from .env, freshness limits
+├── run_pipeline.py    # One full run, approving trades by hand
+├── data/              # SQLite schema and queries
+├── scrapers/          # Prices (yfinance) and news (GDELT, NewsAPI)
+├── llm/               # Prompt, Ollama client, response parser
+├── signals/           # Signals, sizing, approval, exits, performance
+├── broker/            # IBKR paper trading and simulated fills
+├── scheduler/         # Unattended operation
+└── tests/
 ```
 
 ## Troubleshooting
 
-- **`NEWSAPI_KEY not found`** — you haven't created `.env` yet, or it's missing the key. Repeat step 3.
+- **`NEWSAPI_KEY not found`** — harmless if you only use GDELT. Otherwise repeat step 3.
 - **No prices returned for a ticker** — Yahoo Finance can occasionally be slow or briefly unavailable; the price fetcher logs this and simply skips that ticker rather than crashing.
 - **Nothing happens when the scheduler is running** — that's expected outside of 09:15–16:30 ET on weekdays. Check the log line — it'll say "outside trading window, skipping" if a scheduled tick fires early/late in that hour.

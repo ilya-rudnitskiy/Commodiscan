@@ -6,6 +6,7 @@ sys.path.append(str(Path(__file__).resolve().parent.parent))
 
 from broker.ibkr_bridge import IBKRBridge
 from signals import cooldown, portfolio
+from signals.sizer import calculate_position_size
 
 logger = logging.getLogger(__name__)
 
@@ -67,8 +68,33 @@ def _prompt_decision():
 
 
 def _execute_approved_trade(signal, bridge):
+    if signal["action"] != "BUY":
+        raise ValueError(f"Entries are long-only, got action {signal['action']!r}")
+
+    # Signals in a batch are sized together, before any of them has traded, so check
+    # the limits again against the portfolio as it is now.
+    sizing = calculate_position_size(
+        signal["rescaled_confidence"],
+        "bullish",
+        portfolio.get_portfolio_state(),
+        signal["commodity"],
+    )
+    if isinstance(sizing, tuple):
+        print(f"  SKIPPED: {sizing[1]}")
+        return None
+    allocation = min(
+        signal["recommended_allocation_usd"], sizing["recommended_allocation_usd"]
+    )
+
     if not bridge.connect():
         print("  FAILED: could not connect to broker; trade not executed.")
+        return None
+
+    # The broker must agree that nothing is held or pending, or an earlier order whose
+    # outcome was never confirmed could be bought twice.
+    if not bridge.matches_expected_position(signal["etf_ticker"], 0):
+        print(f"  FAILED: broker state for {signal['etf_ticker']} does not match; not trading.")
+        bridge.disconnect()
         return None
 
     price = bridge.get_etf_price(signal["etf_ticker"])
@@ -80,10 +106,10 @@ def _execute_approved_trade(signal, bridge):
         bridge.disconnect()
         return None
 
-    quantity = bridge.calculate_quantity(signal["recommended_allocation_usd"], price)
+    quantity = bridge.calculate_quantity(allocation, price)
     if quantity <= 0:
         print(
-            f"  FAILED: allocation of {_format_currency(signal['recommended_allocation_usd'])} "
+            f"  FAILED: allocation of {_format_currency(allocation)} "
             f"at ${price:.2f}/share rounds down to 0 shares; trade not executed."
         )
         bridge.disconnect()
@@ -97,6 +123,7 @@ def _execute_approved_trade(signal, bridge):
         return None
 
     fill_price = order_result["fill_price"]
+    quantity = order_result["quantity"]
     cost = fill_price * quantity
 
     print(
@@ -116,19 +143,23 @@ def _execute_approved_trade(signal, bridge):
     return cost
 
 
-def present_and_approve_signals(signals):
+def present_and_approve_signals(signals, auto_approve=False):
     approved_count = 0
     rejected_count = 0
     total_allocated = 0.0
 
     total = len(signals)
-    bridge = IBKRBridge(simulation_mode=True)
+    bridge = IBKRBridge()
 
     for index, signal in enumerate(signals, start=1):
         portfolio_state = portfolio.get_portfolio_state()
         _print_signal(index, total, signal, portfolio_state)
 
-        decision = _prompt_decision()
+        if auto_approve:
+            print("Auto-approved.")
+            decision = "a"
+        else:
+            decision = _prompt_decision()
 
         if decision == "s":
             remaining = total - index + 1

@@ -4,6 +4,7 @@ from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
+import config
 from data.database import get_last_headlines, init_db, insert_sentiment_result
 from llm.ollama_client import query_ollama
 from llm.prompt_builder import build_commodity_prompt
@@ -18,10 +19,12 @@ HEADLINE_LIMIT = 25
 def analyse_commodity(commodity_name, ticker):
     init_db()
 
-    headlines = get_last_headlines(commodity_name, n=HEADLINE_LIMIT)
+    headlines = get_last_headlines(
+        commodity_name, n=HEADLINE_LIMIT, max_age_hours=config.MAX_HEADLINE_AGE_HOURS
+    )
     if len(headlines) < MIN_HEADLINES:
         logger.warning(
-            f"Not enough headlines to analyse {commodity_name}: "
+            f"Not enough recent headlines to analyse {commodity_name}: "
             f"found {len(headlines)}, need at least {MIN_HEADLINES}"
         )
         return None

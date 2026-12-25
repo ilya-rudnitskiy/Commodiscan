@@ -6,12 +6,12 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
 from data.database import (
-    delete_position,
     get_cash_balance,
     get_open_positions,
     get_position,
     init_db,
     insert_position,
+    record_exit,
     set_cash_balance,
     update_position_current_price,
 )
@@ -92,7 +92,8 @@ def open_position(commodity, etf_ticker, entry_price, quantity, cost):
     )
 
 
-def close_position(commodity):
+def close_position(commodity, exit_price, reason, quantity=None):
+    """Close all of a position, or the part of it that filled. Returns the proceeds."""
     init_db()
 
     position = get_position(commodity)
@@ -100,10 +101,18 @@ def close_position(commodity):
         logger.warning(f"No open position for {commodity} to close")
         return None
 
-    proceeds = position["current_price"] * position["quantity"]
-    delete_position(commodity)
-    update_cash(proceeds)
-    logger.info(f"Closed position: {commodity} for ${proceeds:.2f}")
+    quantity = position["quantity"] if quantity is None else quantity
+    if not 0 < quantity <= position["quantity"]:
+        raise ValueError(
+            f"Cannot close {quantity} shares of {commodity}: {position['quantity']} held"
+        )
+
+    get_cash_balance(STARTING_CAPITAL)
+    record_exit(
+        position, quantity, exit_price, reason, datetime.now(timezone.utc).isoformat()
+    )
+    proceeds = exit_price * quantity
+    logger.info(f"Closed {quantity:g} shares: {commodity} for ${proceeds:.2f} ({reason})")
     return proceeds
 
 

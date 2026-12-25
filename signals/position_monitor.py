@@ -29,7 +29,7 @@ def check_exit_conditions():
         return []
 
     exited = []
-    bridge = IBKRBridge(simulation_mode=True)
+    bridge = IBKRBridge()
 
     if not bridge.connect():
         logger.error("Could not connect to broker; skipping exit-condition check.")
@@ -64,6 +64,13 @@ def check_exit_conditions():
                 f"— exiting position automatically ***"
             )
 
+            if not bridge.matches_expected_position(etf_ticker, quantity):
+                logger.error(
+                    f"{commodity}: {label} triggered but the broker's {etf_ticker} holding does "
+                    f"not match; not selling — manual attention required."
+                )
+                continue
+
             order_result = bridge.place_market_order(etf_ticker, "SELL", quantity)
             if order_result is None:
                 logger.error(
@@ -72,12 +79,20 @@ def check_exit_conditions():
                 )
                 continue
 
-            proceeds = portfolio.close_position(commodity)
+            sold = order_result["quantity"]
+            exit_price = order_result["fill_price"]
+            proceeds = portfolio.close_position(commodity, exit_price, reason, sold)
+            if sold < quantity:
+                logger.warning(
+                    f"{commodity}: only {sold:g} of {quantity:g} shares sold; the rest stay "
+                    f"open and are checked again next time."
+                )
+            pnl_pct = (exit_price / position["entry_price"] - 1) * 100
             cooldown.record_trade_completion(commodity)
 
             logger.info(
                 f"{commodity}: exited via {reason} at PnL {pnl_pct:.2f}% "
-                f"(fill ${order_result['fill_price']:.2f}, proceeds ${proceeds:.2f})"
+                f"(fill ${exit_price:.2f}, proceeds ${proceeds:.2f})"
             )
 
             exited.append(
@@ -86,8 +101,8 @@ def check_exit_conditions():
                     "etf_ticker": etf_ticker,
                     "reason": reason,
                     "pnl_pct": pnl_pct,
-                    "exit_price": order_result["fill_price"],
-                    "quantity": quantity,
+                    "exit_price": exit_price,
+                    "quantity": sold,
                     "proceeds": proceeds,
                 }
             )

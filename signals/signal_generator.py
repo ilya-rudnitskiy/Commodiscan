@@ -1,10 +1,11 @@
 import logging
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
+import config
 from data.database import get_latest_sentiment, init_db, insert_signal
 from scrapers.price_fetcher import TICKERS
 from signals.calibration import CONFIDENCE_THRESHOLD, meets_threshold, rescale_confidence
@@ -21,10 +22,11 @@ ETF_PROXIES = {
     "Copper": "COPX",
 }
 
-SENTIMENT_TO_ACTION = {
-    "bullish": "BUY",
-    "bearish": "SELL",
-}
+
+def _is_fresh(sentiment_result):
+    analysed_at = datetime.fromisoformat(sentiment_result["analysed_at"])
+    max_age = timedelta(hours=config.MAX_SENTIMENT_AGE_HOURS)
+    return datetime.now(timezone.utc) - analysed_at <= max_age
 
 
 def generate_signals():
@@ -35,6 +37,14 @@ def generate_signals():
     sentiment_by_commodity = {
         commodity: get_latest_sentiment(commodity) for commodity in commodities
     }
+    for commodity, result in sentiment_by_commodity.items():
+        if result is not None and not _is_fresh(result):
+            logger.info(
+                f"{commodity}: ignoring sentiment from {result['analysed_at']} "
+                f"(older than {config.MAX_SENTIMENT_AGE_HOURS}h)"
+            )
+            sentiment_by_commodity[commodity] = None
+
     all_current_sentiments = [
         result["sentiment"]
         for result in sentiment_by_commodity.values()
@@ -47,12 +57,13 @@ def generate_signals():
         sentiment_result = sentiment_by_commodity[commodity]
 
         if sentiment_result is None:
-            logger.info(f"{commodity}: skipped — no sentiment result available")
+            logger.info(f"{commodity}: skipped — no current sentiment result")
             continue
 
         sentiment = sentiment_result["sentiment"]
-        if sentiment == "neutral":
-            logger.info(f"{commodity}: skipped — sentiment is neutral")
+        if sentiment != "bullish":
+            # Long-only: a bearish view means staying out, not selling short.
+            logger.info(f"{commodity}: skipped — sentiment is {sentiment} (long-only)")
             continue
 
         raw_confidence = sentiment_result["confidence"]
@@ -88,7 +99,7 @@ def generate_signals():
         signal = {
             "commodity": commodity,
             "etf_ticker": ETF_PROXIES[commodity],
-            "action": SENTIMENT_TO_ACTION[sentiment],
+            "action": "BUY",
             "recommended_allocation_usd": sizing_result["recommended_allocation_usd"],
             "recommended_allocation_pct": sizing_result["recommended_allocation_pct"],
             "raw_confidence": raw_confidence,

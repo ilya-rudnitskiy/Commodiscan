@@ -48,11 +48,12 @@ def main():
         new_count = 0
         for article in articles:
             url = article.get("url")
-            if not url or headline_exists(url):
+            title = (article.get("title") or "").strip()
+            if not url or not title or headline_exists(url, commodity, title):
                 continue
             insert_headline(
                 commodity=commodity,
-                headline=article.get("title", ""),
+                headline=title,
                 source=(article.get("source") or {}).get("name"),
                 url=url,
                 published_at=article.get("publishedAt"),

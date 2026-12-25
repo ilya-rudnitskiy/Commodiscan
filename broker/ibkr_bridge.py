@@ -8,6 +8,8 @@ sys.path.append(str(Path(__file__).resolve().parent.parent))
 
 import yfinance as yf
 
+import config
+
 # ib_insync's eventkit dependency requires a current event loop at import time;
 # newer Python no longer creates one implicitly outside the main thread's first use.
 try:
@@ -23,10 +25,23 @@ IBKR_HOST = "127.0.0.1"
 IBKR_PORT = 7497
 IBKR_CLIENT_ID = 1
 ORDER_FILL_TIMEOUT_SECONDS = 30
+ORDER_CANCEL_TIMEOUT_SECONDS = 10
+PRICE_TIMEOUT_SECONDS = 10
+DELAYED_MARKET_DATA = 3  # live quotes where subscribed, otherwise 15-minute delayed
+
+
+def _ensure_event_loop():
+    """ib_insync needs an event loop, and scheduler jobs run in threads without one."""
+    try:
+        asyncio.get_event_loop()
+    except RuntimeError:
+        asyncio.set_event_loop(asyncio.new_event_loop())
 
 
 class IBKRBridge:
-    def __init__(self, simulation_mode=True):
+    def __init__(self, simulation_mode=None):
+        if simulation_mode is None:
+            simulation_mode = config.BROKER_MODE == config.SIMULATION
         self.simulation_mode = simulation_mode
         self.ib = None
         self._connected = False
@@ -38,6 +53,7 @@ class IBKRBridge:
             self._connected = True
             return True
 
+        _ensure_event_loop()
         self.ib = IB()
         try:
             self.ib.connect(IBKR_HOST, IBKR_PORT, clientId=IBKR_CLIENT_ID, timeout=10)
@@ -53,7 +69,15 @@ class IBKRBridge:
         self._connected = self.ib.isConnected()
         if not self._connected:
             logger.error(f"Could not connect to TWS at {IBKR_HOST}:{IBKR_PORT}.")
-        return self._connected
+            return False
+
+        # IBKR paper account numbers start with D. Refuse anything else, whatever the port.
+        accounts = self.ib.managedAccounts()
+        if not accounts or not all(a.startswith("D") for a in accounts):
+            logger.error("TWS is not logged in to a paper account; refusing to trade.")
+            self.disconnect()
+            return False
+        return True
 
     def disconnect(self):
         if self.simulation_mode:
@@ -85,12 +109,17 @@ class IBKRBridge:
         try:
             contract = Stock(ticker, "SMART", "USD")
             self.ib.qualifyContracts(contract)
+            self.ib.reqMarketDataType(DELAYED_MARKET_DATA)
             market_data = self.ib.reqMktData(contract, "", False, False)
-            self.ib.sleep(2)
-            price = market_data.marketPrice()
+            price = math.nan
+            for _ in range(PRICE_TIMEOUT_SECONDS):
+                self.ib.sleep(1)
+                price = market_data.marketPrice()
+                if price > 0:
+                    break
             self.ib.cancelMktData(contract)
 
-            if price is None or price != price:
+            if not price > 0:
                 logger.error(
                     f"No market price available for {ticker} — the market may be closed "
                     f"or the contract could not be resolved."
@@ -126,7 +155,7 @@ class IBKRBridge:
                 f"[SIMULATED TRADE] {action} {quantity} {ticker} @ ${price:.2f} "
                 f"(order id: {order_id})"
             )
-            return {"order_id": order_id, "fill_price": price}
+            return {"order_id": order_id, "fill_price": price, "quantity": quantity}
 
         if not self._connected:
             logger.error("Not connected to TWS. Call connect() first.")
@@ -138,18 +167,24 @@ class IBKRBridge:
             order = MarketOrder(action, quantity)
             trade = self.ib.placeOrder(contract, order)
 
-            for _ in range(ORDER_FILL_TIMEOUT_SECONDS):
-                if trade.isDone():
-                    break
-                if not self.ib.isConnected():
+            if not self._wait_until_done(trade, ORDER_FILL_TIMEOUT_SECONDS):
+                logger.warning(
+                    f"Order for {ticker} not filled after {ORDER_FILL_TIMEOUT_SECONDS}s "
+                    f"(status: {trade.orderStatus.status}); cancelling it."
+                )
+                if self.ib.isConnected():
+                    self.ib.cancelOrder(order)
+                if not self._wait_until_done(trade, ORDER_CANCEL_TIMEOUT_SECONDS):
                     logger.error(
-                        f"Lost connection to TWS while the order for {ticker} was pending. "
-                        f"Order status is unknown — check TWS directly before retrying."
+                        f"Could not confirm what happened to the order for {ticker} (status: "
+                        f"{trade.orderStatus.status}). Check TWS. {ticker} will not be traded "
+                        f"while the broker's position differs from the local record."
                     )
-                    return None
-                self.ib.sleep(1)
 
-            if trade.orderStatus.status != "Filled":
+            # Shares can fill before (or while) an order is cancelled, so go by what
+            # filled, not by the final status.
+            filled = trade.orderStatus.filled
+            if not filled > 0:
                 logger.error(
                     f"Order for {ticker} did not fill (status: {trade.orderStatus.status}). "
                     f"This can happen outside market hours or if the order was rejected."
@@ -159,13 +194,45 @@ class IBKRBridge:
             fill_price = trade.orderStatus.avgFillPrice
             order_id = trade.order.orderId
             logger.info(
-                f"Order filled: {action} {quantity} {ticker} @ ${fill_price:.2f} "
-                f"(order id: {order_id})"
+                f"Order filled: {action} {filled:g} of {quantity:g} {ticker} "
+                f"@ ${fill_price:.2f} (order id: {order_id})"
             )
-            return {"order_id": order_id, "fill_price": fill_price}
+            return {"order_id": order_id, "fill_price": fill_price, "quantity": filled}
         except Exception as e:
             logger.error(f"Error placing order for {ticker}: {e}")
             return None
+
+    def _wait_until_done(self, trade, timeout_seconds):
+        for _ in range(timeout_seconds):
+            if trade.isDone() or not self.ib.isConnected():
+                break
+            self.ib.sleep(1)
+        return trade.isDone()
+
+    def matches_expected_position(self, ticker, expected_quantity):
+        """True if the broker holds exactly this many shares and has no order pending."""
+        if self.simulation_mode:
+            return True
+
+        held = self.get_position(ticker)
+        if held is None:
+            return False
+        try:
+            pending = [
+                t for t in self.ib.reqAllOpenOrders()
+                if t.contract.symbol == ticker and not t.isDone()
+            ]
+        except Exception as e:
+            logger.error(f"Error fetching open orders for {ticker}: {e}")
+            return False
+
+        if held != expected_quantity or pending:
+            logger.error(
+                f"{ticker}: broker holds {held:g} shares with {len(pending)} order(s) pending, "
+                f"but the local record says {expected_quantity:g} shares. Fix this in TWS."
+            )
+            return False
+        return True
 
     def get_position(self, ticker):
         if self.simulation_mode:

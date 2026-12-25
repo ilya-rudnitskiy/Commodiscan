@@ -2,6 +2,7 @@ import json
 import sys
 import unittest
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -88,13 +89,14 @@ class TestDatabaseSentimentStorage(unittest.TestCase):
             )
 
     def test_stores_and_retrieves_sentiment_result(self):
+        published_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         for i in range(5):
             insert_headline(
                 commodity=self.commodity,
                 headline=f"Test headline {i}",
                 source="Test Source",
                 url=f"http://example.com/test-{uuid.uuid4()}",
-                published_at=f"2026-01-0{i + 1}T00:00:00Z",
+                published_at=published_at,
                 collected_at="2026-01-01T00:00:00Z",
             )
 

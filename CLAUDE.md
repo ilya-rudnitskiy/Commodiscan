@@ -8,14 +8,13 @@ A local LLM-powered commodities trading signal system. The LLM runs locally (no 
 
 **Phase 2: Local LLM Sentiment Analysis** — complete. Local Ollama-backed layer reads headlines from the database and produces structured sentiment output, validated end-to-end. See "Phase 2: LLM Integration" below.
 
-**Phase 3: Signal, Sizing & Broker Integration** — in progress. Turns sentiment output into sized paper trades via IBKR. See "Phase 3: Signals & Broker" below.
+**Phase 3: Signal, Sizing & Broker Integration** — complete in simulation; IBKR paper mode is tested against a fake TWS but not yet a real one. Turns sentiment output into sized paper trades via IBKR. See "Phase 3: Signals & Broker" below.
 
 ## Tracked Commodities
 
 | Commodity | yfinance Ticker |
 |---|---|
 | WTI Crude Oil | `CL=F` |
-| Brent Crude Oil | `BZ=F` |
 | Natural Gas | `NG=F` |
 | Gold | `GC=F` |
 | Copper | `HG=F` |
@@ -25,7 +24,7 @@ A local LLM-powered commodities trading signal system. The LLM runs locally (no 
 - **Python 3.14** (target was 3.11, but that version isn't installed on the dev machine; venv was created with the system Python 3.14.6 instead — revisit if 3.11-specific behavior becomes a blocker)
 - **SQLite** — persistence for prices, news, and signals
 - **APScheduler** — scheduled/recurring ingestion jobs
-- **BeautifulSoup** + **NewsAPI** — news scraping and ingestion
+- **GDELT** (primary) + **NewsAPI** (optional, 24h delay on the free plan) — news ingestion
 - **yfinance** — commodity price data
 - **Ollama** running **Gemma 4 E4B** at `localhost:11434` — local LLM sentiment analysis (Phase 2, no external LLM API calls)
 - **ib_insync** — Python client for Interactive Brokers TWS API (Phase 3, paper trading)
@@ -74,7 +73,7 @@ Every call to Ollama must handle the case where it's unavailable (not running, c
 
 New scripts for this phase live in `/signals` (signal generation and position sizing) and `/broker` (IBKR integration).
 
-**Trading instruments** — Alpaca doesn't support futures, so commodity ETFs are traded as proxies for the futures tickers used elsewhere in this project:
+**Trading instruments** — commodity ETFs are traded as proxies for the futures tickers used elsewhere in this project:
 
 | Commodity | Futures Ticker | ETF Proxy |
 |---|---|---|
@@ -85,6 +84,14 @@ New scripts for this phase live in `/signals` (signal generation and position si
 
 **Broker**: IBKR TWS, running locally on port `7497` (paper trading), via `ib_insync`.
 
+**Long-only**: bearish sentiment means no entry. Nothing may open a short.
+
+**Modes** (`config.py`, from `.env`): `BROKER_MODE=simulation|paper`, each with its own database file. `AUTO_APPROVE` applies to the scheduler, which must never call `input()`.
+
+**Threading**: scheduler jobs share one worker thread, so they never overlap. ib_insync needs an event loop in that thread; `IBKRBridge.connect()` creates it.
+
+**Trade history**: every exit goes through `portfolio.close_position()`, which writes to the `trades` table at the actual fill price.
+
 **Position sizing**: half-Kelly, weighted by the LLM's `confidence` score.
 
 **Risk parameters**:
@@ -93,6 +100,7 @@ New scripts for this phase live in `/signals` (signal generation and position si
 - Max total deployment: 60% of portfolio
 - Minimum confidence to act on a signal: 0.60
 - Cooldown between trades on the same commodity: 24 hours
+- Maximum sentiment age: 24 hours; maximum headline age: 72 hours
 - Stop-loss: 5%
 - Take-profit: 8%
 
