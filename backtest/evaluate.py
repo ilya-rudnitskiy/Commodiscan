@@ -4,7 +4,8 @@ import numpy as np
 import pandas as pd
 
 from backtest import settings
-from signals.calibration import meets_threshold, rescale_confidence
+from backtest.replay import replay
+from signals.calibration import rescale_confidence
 from signals.sizer import MAX_ALLOCATION_PCT
 
 DIRECTION = {"bullish": 1, "bearish": -1, "neutral": 0}
@@ -17,23 +18,20 @@ def build_tables(scores, opens, closes, days):
     returns = (opens.shift(-1) / opens - 1).loc[days]  # today's open to the next open
 
     empty = pd.DataFrame(np.nan, index=days, columns=columns)
-    score, raw, weight = empty.copy(), empty.copy(), empty.copy()
+    score, raw = empty.copy(), empty.copy()
     for day, group in scores[scores["day"].isin(days)].groupby("day"):
         sentiments = list(group["sentiment"])
         for row in group.itertuples():
             confidence = rescale_confidence(row.confidence, row.sentiment, sentiments)
             score.loc[day, row.commodity] = DIRECTION[row.sentiment] * confidence
             raw.loc[day, row.commodity] = row.confidence
-            buys = row.sentiment == "bullish" and meets_threshold(confidence)
-            half_kelly = (2 * confidence - 1) / 2
-            weight.loc[day, row.commodity] = min(half_kelly, MAX_ALLOCATION_PCT) if buys else 0.0
 
     # Known before today's open: yesterday's close against the close 20 days earlier.
     trend = (closes.shift(1) / closes.shift(1 + settings.MOMENTUM_DAYS) - 1).loc[days]
     momentum = (trend > 0) * MAX_ALLOCATION_PCT
     hold = pd.DataFrame(MAX_ALLOCATION_PCT, index=days, columns=columns)
     return {"returns": returns, "score": score, "raw_confidence": raw,
-            "weights": {"CommodiScan": weight, "Buy and hold": hold, "Momentum": momentum}}
+            "weights": {"Buy and hold": hold, "Momentum": momentum}}
 
 
 # --- does the score predict the next day? ---
@@ -111,25 +109,13 @@ def calibration(score, raw_confidence, returns):
 
 # --- would trading on it have made money? ---
 
-def simulate(weights, returns, traded, cost_per_side):
-    """Daily portfolio returns after costs. All strategies trade only on days with a score,
-    so a gap in the news data affects them equally and is not charged as a trade."""
-    w = np.where(traded, np.nan_to_num(weights), 0.0)
-    r = np.nan_to_num(returns)
-    costs, trades = np.zeros(len(w)), 0
-    for j in range(w.shape[1]):
-        rows = np.flatnonzero(traded[:, j])
-        if not len(rows):
-            continue
-        held = w[rows, j]
-        changes = np.abs(np.diff(held, prepend=0.0))
-        costs[rows] += changes * cost_per_side
-        costs[rows[-1]] += held[-1] * cost_per_side  # sell what is left at the end
-        trades += int(((held > 0) & (np.concatenate([[0.0], held[:-1]]) == 0)).sum())
-    return (w * r).sum(axis=1) - costs, w, trades
+def simulate(weights, returns, cost_per_side):
+    """Daily returns, after costs, of a simple strategy that sets its weights at each open."""
+    changes = np.abs(np.diff(weights, axis=0, prepend=np.zeros((1, weights.shape[1]))))
+    return (weights * returns).sum(axis=1) - changes.sum(axis=1) * cost_per_side
 
 
-def performance(daily, weights, trades):
+def performance(daily, average_invested):
     equity = np.cumprod(1 + daily)
     peak = np.maximum.accumulate(np.concatenate([[1.0], equity]))[1:]
     spread = daily.std(ddof=1) if len(daily) > 1 else 0.0
@@ -138,8 +124,7 @@ def performance(daily, weights, trades):
         "volatility": float(spread * np.sqrt(252)),
         "sharpe": float(daily.mean() / spread * np.sqrt(252)) if spread > 1e-12 else np.nan,
         "max_drawdown": float((equity / peak - 1).min()),
-        "average_invested": float(weights.sum(axis=1).mean()),
-        "trades": trades,
+        "average_invested": float(average_invested),
     }
 
 
@@ -158,8 +143,8 @@ def verdict(result):
     return "There is no reliable evidence that the scores predict next-day moves."
 
 
-def evaluate(scores, opens, closes, days):
-    """Returns (summary, daily returns by strategy)."""
+def evaluate(scores, opens, closes, samples, days):
+    """Returns (summary, daily returns by strategy, the replay's closed trades)."""
     scored_days = sorted(set(scores["day"]) & set(days))
     if not scored_days:
         raise SystemExit("Nothing has been scored yet, so there is nothing to report.")
@@ -192,17 +177,26 @@ def evaluate(scores, opens, closes, days):
             for j, name in enumerate(tables["score"].columns)
         },
         "calibration": calibration(score, tables["raw_confidence"].to_numpy(), returns),
-        "strategies": {}, "sharpe_by_cost_bps": {},
+        "strategies": {}, "sharpe_by_cost": {},
     }
 
+    # The cost used for the results goes last, so that replay.db keeps those trades.
     daily = pd.DataFrame(index=days)
-    for name, weights in tables["weights"].items():
-        values, held, trades = simulate(weights.to_numpy(), returns, traded, settings.COST_PER_SIDE)
-        daily[name] = values
-        result["strategies"][name] = performance(values, held, trades)
-        result["sharpe_by_cost_bps"][name] = {
-            bps: performance(*simulate(weights.to_numpy(), returns, traded, bps / 1e4))["sharpe"]
-            for bps in (0, 5, 10, 20)
-        }
+    others = [c for c in settings.COSTS_TO_COMPARE if c != settings.COST_PER_SIDE]
+    for cost in (*others, settings.COST_PER_SIDE):
+        live, statistics, trades = replay(scores, opens, samples, days, cost)
+        runs = {"CommodiScan": (live, statistics["average_invested"])}
+        for name, weights in tables["weights"].items():
+            weights = weights.to_numpy()
+            runs[name] = (simulate(weights, returns, cost), weights.sum(axis=1).mean())
+        for name, (values, invested) in runs.items():
+            found = performance(values, invested)
+            result["sharpe_by_cost"].setdefault(name, {})[f"{cost:.2%}"] = found["sharpe"]
+            if cost == settings.COST_PER_SIDE:
+                daily[name] = values
+                result["strategies"][name] = found
+    for name, by_cost in result["sharpe_by_cost"].items():
+        result["sharpe_by_cost"][name] = dict(sorted(by_cost.items()))
+    result["replay"] = statistics
     result["verdict"] = verdict(result)
-    return result, daily
+    return result, daily, trades

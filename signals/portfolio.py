@@ -1,10 +1,10 @@
 import logging
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
+import clock
 from data.database import (
     get_cash_balance,
     get_open_positions,
@@ -77,7 +77,7 @@ def open_position(commodity, etf_ticker, entry_price, quantity, cost):
             f"A position for {commodity} is already open; close it before opening a new one."
         )
 
-    opened_at = datetime.now(timezone.utc).isoformat()
+    opened_at = clock.now().isoformat()
     insert_position(
         commodity=commodity,
         etf_ticker=etf_ticker,
@@ -109,7 +109,7 @@ def close_position(commodity, exit_price, reason, quantity=None):
 
     get_cash_balance(STARTING_CAPITAL)
     record_exit(
-        position, quantity, exit_price, reason, datetime.now(timezone.utc).isoformat()
+        position, quantity, exit_price, reason, clock.now().isoformat()
     )
     proceeds = exit_price * quantity
     logger.info(f"Closed {quantity:g} shares: {commodity} for ${proceeds:.2f} ({reason})")

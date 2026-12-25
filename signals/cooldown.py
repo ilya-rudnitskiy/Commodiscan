@@ -4,6 +4,7 @@ from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
+import clock
 from data.database import get_last_trade_completion, init_db, insert_cooldown_log
 
 COOLDOWN_HOURS = 24
@@ -21,7 +22,7 @@ def is_on_cooldown(commodity):
         last_completed = last_completed.replace(tzinfo=timezone.utc)
 
     expires_at = last_completed + timedelta(hours=COOLDOWN_HOURS)
-    now = datetime.now(timezone.utc)
+    now = clock.now()
 
     if now < expires_at:
         remaining = expires_at - now
@@ -39,7 +40,7 @@ def is_on_cooldown(commodity):
 
 def record_trade_completion(commodity):
     init_db()
-    completed_at = datetime.now(timezone.utc).isoformat()
+    completed_at = clock.now().isoformat()
     insert_cooldown_log(commodity, completed_at)
     return completed_at
 

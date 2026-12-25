@@ -5,6 +5,7 @@ import json
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
+from datetime import time as dt_time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -21,6 +22,7 @@ from llm.response_parser import parse_llm_response
 from scrapers.gdelt_scraper import (
     SEARCH_TERMS,
     SECONDS_BETWEEN_REQUESTS,
+    clean_title,
     fetch_headlines,
     parse_seendate,
 )
@@ -29,7 +31,8 @@ from signals.signal_generator import ETF_PROXIES
 DB_PATH = Path(__file__).resolve().parent.parent / "data" / "backtest.db"
 EASTERN = ZoneInfo("America/New_York")
 QUERIES = dict(SEARCH_TERMS.values())  # commodity -> GDELT query
-RETRY_WAITS_SECONDS = (15, 60)
+RETRY_WAITS_SECONDS = (20, 60, 300)
+MAX_SECONDS_BETWEEN_REQUESTS = 20
 MAX_CONSECUTIVE_FAILURES = 5
 
 
@@ -61,6 +64,8 @@ def connect():
         """
         CREATE TABLE IF NOT EXISTS prices (
             ticker TEXT, day TEXT, open REAL, close REAL, PRIMARY KEY (ticker, day));
+        CREATE TABLE IF NOT EXISTS hourly (
+            ticker TEXT, time TEXT, open REAL, close REAL, PRIMARY KEY (ticker, time));
         CREATE TABLE IF NOT EXISTS headlines (
             commodity TEXT, day TEXT, version TEXT, headlines TEXT,
             PRIMARY KEY (commodity, day, version));
@@ -97,6 +102,67 @@ def update_prices(conn):
         with conn:  # replace the whole series: past prices are re-adjusted for dividends
             conn.execute("DELETE FROM prices WHERE ticker = ?", (ticker,))
             conn.executemany("INSERT INTO prices VALUES (?, ?, ?, ?)", rows)
+        _update_hourly(conn, ticker, today)
+
+
+def _update_hourly(conn, ticker, today):
+    # Yahoo only serves the last 730 days of hourly prices, so older ones are kept.
+    start = max(settings.START_DATE, today - timedelta(days=729))
+    try:
+        history = yf.Ticker(ticker).history(
+            start=start.isoformat(), end=today.isoformat(), interval="1h", auto_adjust=False
+        )
+    except Exception as e:
+        print(f"Could not download hourly {ticker} prices: {e}")
+        return
+    if len(history):
+        history = history.dropna(subset=["Open", "Close"])
+    with conn:
+        conn.executemany(
+            "INSERT OR REPLACE INTO hourly VALUES (?, ?, ?, ?)",
+            [
+                (ticker, index.tz_convert("UTC").isoformat(), float(row.Open), float(row.Close))
+                for index, row in history.iterrows()
+            ],
+        )
+
+
+def load_samples(conn, opens, closes):
+    """Prices through each day: {day: [(utc time, {ticker: price}), ...]}.
+
+    Each day has its open, the start of every later hour and the close. Hourly prices are
+    scaled to the adjusted daily open, so splits and dividends do not look like price moves.
+    Days without hourly prices fall back to just the open and the close.
+    """
+    frame = pd.read_sql("SELECT * FROM hourly ORDER BY time", conn)
+    frame["time"] = pd.to_datetime(frame["time"], utc=True, format="ISO8601")
+    local = frame["time"].dt.tz_convert(EASTERN)
+    frame["day"] = local.dt.date.astype(str)
+    minutes = local.dt.hour * 60 + local.dt.minute
+    frame = frame[(minutes >= 9 * 60 + 30) & (minutes < 16 * 60)]
+
+    samples = {day: {} for day in opens.index}
+    hourly_days = 0
+    grouped = {key: group for key, group in frame.groupby(["day", "ticker"])}
+    for day in opens.index:
+        date = datetime.fromisoformat(day).date()
+        opening, closing = (
+            datetime.combine(date, dt_time(*at), tzinfo=EASTERN).astimezone(timezone.utc)
+            for at in ((9, 30), (15, 59))
+        )
+        for commodity, ticker in ETF_PROXIES.items():
+            first, last = opens.loc[day, commodity], closes.loc[day, commodity]
+            samples[day].setdefault(opening, {})[ticker] = float(first)
+            bars = grouped.get((day, ticker))
+            if bars is not None:
+                scale = first / bars["open"].iloc[0]
+                for bar in bars.iloc[1:].itertuples():
+                    samples[day].setdefault(bar.time.to_pydatetime(), {})[ticker] = float(
+                        bar.open * scale)
+                hourly_days += 1
+            samples[day].setdefault(closing, {})[ticker] = float(last)
+    share = hourly_days / (len(opens.index) * len(ETF_PROXIES)) if len(opens.index) else 0.0
+    return {day: sorted(quotes.items()) for day, quotes in samples.items()}, share
 
 
 def load_prices(conn):
@@ -137,7 +203,7 @@ def clean_headlines(articles, start, end):
     """
     kept, seen = [], set()
     for article in articles:
-        title = (article.get("title") or "").strip()
+        title = clean_title(article.get("title"))
         try:
             published = parse_seendate(article.get("seendate") or "")
         except ValueError:
@@ -156,11 +222,12 @@ def clean_headlines(articles, start, end):
 class HeadlineSource:
     def __init__(self):
         self._last_request = 0.0
+        self._spacing = SECONDS_BETWEEN_REQUESTS
 
     def get(self, commodity, day):
         start, end = headline_window(day)
         for wait in (*RETRY_WAITS_SECONDS, None):
-            pause = SECONDS_BETWEEN_REQUESTS - (time.monotonic() - self._last_request)
+            pause = self._spacing - (time.monotonic() - self._last_request)
             time.sleep(max(0.0, pause))
             try:
                 articles = fetch_headlines(
@@ -171,7 +238,10 @@ class HeadlineSource:
                 error = e
             finally:
                 self._last_request = time.monotonic()
+            # GDELT often refuses requests even at its stated limit, so slow down.
+            self._spacing = min(self._spacing + 2, MAX_SECONDS_BETWEEN_REQUESTS)
             if wait is not None:
+                print(f"  GDELT is busy, waiting {wait}s before trying again...", flush=True)
                 time.sleep(wait)
         print(f"  {commodity} {day}: no answer from GDELT ({error})")
         return None
@@ -209,7 +279,7 @@ def collect(conn, days):
     done_now = 0
 
     for number, day in enumerate(sorted(days, reverse=True), start=1):
-        worked = False
+        new = []
         for commodity in QUERIES:
             key = (commodity, day, score_version(commodity))
             if conn.execute(
@@ -231,21 +301,22 @@ def collect(conn, days):
                 continue
 
             failures = 0
-            worked = True
+            new.append(f"{commodity} {result['sentiment']} {result['confidence']:.2f}")
             with conn:
                 conn.execute(
                     "INSERT INTO scores VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (*key, result["sentiment"], result["confidence"], result["reasoning"],
                      len(headlines)),
                 )
-        if worked:
+        if new:
             done_now += 1
             left = (time.monotonic() - started) / done_now * (len(days) - number) / 3600
-            print(f"  {day} done ({number}/{len(days)} days, about {left:.1f}h left)", flush=True)
+            print(f"  [{number}/{len(days)}, about {left:.1f}h left] {day}: {', '.join(new)}",
+                  flush=True)
 
 
 def load_scores(conn):
-    frame = pd.read_sql("SELECT * FROM scores", conn)
+    frame = pd.read_sql("SELECT * FROM scores ORDER BY rowid", conn)
     current = frame["commodity"].map(score_version) == frame["version"]
     return frame[current].drop(columns="version")
 

@@ -1,13 +1,17 @@
 """The historical test: no hindsight, correct arithmetic, and no edge found in noise."""
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from backtest import collect, evaluate, report, settings
+import clock
+import config
+import data.database as database
+from backtest import collect, evaluate, quick, replay, report, settings
+from scrapers.gdelt_scraper import clean_title
 from signals.signal_generator import ETF_PROXIES
 
 COMMODITIES = list(ETF_PROXIES)
@@ -20,6 +24,12 @@ def make_market(n_days, seed=0, volatility=0.015):
     moves = rng.normal(0, volatility, (len(index), 4)) + rng.normal(0, 0.005, (len(index), 1))
     opens = pd.DataFrame(100 * np.cumprod(1 + moves, axis=0), index=index, columns=COMMODITIES)
     return opens, opens.copy(), index[30:-1][:n_days]
+
+
+def make_samples(opens, days):
+    """Prices at the open of each day only."""
+    return {day: [(replay._utc(day, time(9, 30)),
+                   {ETF_PROXIES[c]: opens.loc[day, c] for c in COMMODITIES})] for day in days}
 
 
 def make_scores(opens, days, skill, seed=1):
@@ -39,8 +49,10 @@ def make_scores(opens, days, skill, seed=1):
 
 
 @pytest.fixture
-def quick(monkeypatch):
+def fast(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "BOOTSTRAP_SAMPLES", 100)
+    monkeypatch.setattr(settings, "COSTS_TO_COMPARE", (settings.COST_PER_SIDE,))
+    monkeypatch.setattr(evaluate, "replay", lambda *args: replay.replay(*args, tmp_path / "r.db"))
 
 
 # --- no hindsight ---
@@ -93,42 +105,108 @@ def test_the_last_priced_day_is_not_tested():
 
 # --- arithmetic ---
 
-def test_simulation_by_hand():
+def test_benchmark_costs_by_hand():
     weights = np.array([[0.1], [0.1], [0.0], [0.1]])
     returns = np.array([[0.10], [-0.05], [0.50], [0.20]])
-    daily, _, trades = evaluate.simulate(weights, returns, np.ones((4, 1), bool), 0.01)
-    # Buy (0.1 x 1%), hold, sell, then buy again and sell on the final day.
-    assert daily == pytest.approx([0.010 - 0.001, -0.005, -0.001, 0.020 - 0.002])
-    assert trades == 2
-
-
-def test_days_without_a_score_are_not_traded():
-    traded = np.array([[True], [False], [True]])
-    daily, _, trades = evaluate.simulate(np.full((3, 1), 0.1), np.full((3, 1), 0.1), traded, 0)
-    assert daily == pytest.approx([0.01, 0, 0.01])
-    assert trades == 1
+    daily = evaluate.simulate(weights, returns, 0.01)
+    assert daily == pytest.approx([0.010 - 0.001, -0.005, -0.001, 0.020 - 0.001])
 
 
 def test_drawdown_counts_a_loss_on_the_first_day():
-    stats = evaluate.performance(np.array([-0.1, 0.05]), np.ones((2, 1)), 1)
+    stats = evaluate.performance(np.array([-0.1, 0.05]), 1)
     assert stats["max_drawdown"] == pytest.approx(-0.1)
 
 
-def test_bearish_and_weak_calls_hold_nothing():
-    opens, closes, days = make_market(5)
-    rows = [(c, days[0], s, conf, "r", 9) for c, (s, conf) in zip(
-        COMMODITIES, [("bearish", 0.75), ("bullish", 0.60), ("bullish", 0.62), ("bullish", 0.75)])]
-    scores = pd.DataFrame(rows, columns=["commodity", "day", "sentiment", "confidence",
-                                         "reasoning", "headline_count"])
-    weights = evaluate.build_tables(scores, opens, closes, days)["weights"]["CommodiScan"]
-    assert list(weights.loc[days[0]]) == pytest.approx([0, 0, 0.12, 0.15])
+# --- replaying the live code ---
+
+def run_replay(tmp_path, gold_prices, sentiments, cost=0.0):
+    """One commodity, with a price at the open, noon and close of each day."""
+    days = [d.date().isoformat() for d in pd.bdate_range("2025-03-03", periods=len(gold_prices) + 1)]
+    opens = pd.DataFrame(100.0, index=days, columns=COMMODITIES)
+    opens["Gold"] = [p[0] for p in gold_prices] + [gold_prices[-1][-1]]
+    samples = {
+        day: [(replay._utc(day, time(hour, 30)), {"GLD": price, "USO": 100.0, "UNG": 100.0, "COPX": 100.0})
+              for hour, price in zip((9, 12, 15), prices)]
+        for day, prices in zip(days, gold_prices)
+    }
+    scores = pd.DataFrame(
+        [("Gold", day, s, 0.75, "r", 9) for day, s in zip(days, sentiments) if s],
+        columns=["commodity", "day", "sentiment", "confidence", "reasoning", "headline_count"])
+    return replay.replay(scores, opens, samples, days[:-1], cost, tmp_path / "replay.db")
+
+
+def test_replay_buys_stops_out_and_cools_down(tmp_path):
+    daily, stats, trades = run_replay(
+        tmp_path,
+        # Bought at 100, still held at 96, stopped at 94. The bullish view stays, but the
+        # 24-hour cooldown blocks a new trade until 12:30 the next day, at 80.
+        [(100, 96, 97), (95.5, 94, 93), (90, 80, 82)], ["bullish"] * 3)
+    (trade,) = trades
+    assert (trade["entry_price"], trade["exit_price"], trade["quantity"]) == (100, 94, 15)
+    assert trade["exit_reason"] == "stop_loss"
+    assert trade["opened_at"].startswith("2025-03-03T14:30")
+    assert trade["closed_at"].startswith("2025-03-04T17:30")
+    assert stats["open_positions"] == 1  # the second purchase
+    shares = int(0.15 * (10000 - 90) / 80)
+    assert stats["final_value"] == pytest.approx(10000 - 90 + shares * 2)
+    assert np.prod(1 + daily) == pytest.approx(stats["final_value"] / 10000)
+
+
+def test_replay_takes_profit_and_charges_costs(tmp_path):
+    _, _, (trade,) = run_replay(tmp_path, [(100, 110, 110)], ["bullish"], cost=0.01)
+    assert trade["entry_price"] == pytest.approx(101)
+    assert trade["exit_price"] == pytest.approx(110 * 0.99)
+
+
+def test_replay_stays_out_without_a_bullish_score(tmp_path):
+    for sentiments in (["bearish", "bearish"], ["neutral", "neutral"], [None, None]):
+        _, stats, trades = run_replay(tmp_path, [(100, 90, 120), (120, 90, 150)], sentiments)
+        assert trades == [] and stats["final_value"] == 10000
+
+
+def test_replay_lets_a_score_expire(tmp_path):
+    # The score is made at 09:00 and the first chance to trade is 09:30.
+    prices = [(100, 100, 100)]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(config, "MAX_SENTIMENT_AGE_HOURS", 0.1)
+        _, stats, _ = run_replay(tmp_path, prices, ["bullish"])
+    assert stats["open_positions"] == 0
+
+
+def test_replay_puts_the_clock_and_database_back(tmp_path):
+    before = database.DB_PATH
+    run_replay(tmp_path, [(100, 100, 100)], ["bullish"])
+    assert database.DB_PATH == before
+    assert abs(clock.now() - datetime.now(timezone.utc)).total_seconds() < 5
+    assert database.get_open_positions() == []
+
+
+def test_hourly_prices_are_scaled_across_a_split(services):
+    # Raw hourly prices are twice the adjusted daily ones, as before a 2-for-1 split.
+    conn = collect.connect()
+    day = "2025-03-03"
+    with conn:
+        for at, price in (("14:30", 200), ("15:30", 210), ("20:30", 190), ("21:30", 999)):
+            conn.execute("INSERT INTO hourly VALUES ('GLD', ?, ?, ?)",
+                         (f"{day}T{at}:00+00:00", price, price))
+    table = pd.DataFrame(100.0, index=[day], columns=COMMODITIES)
+    samples, share = collect.load_samples(conn, table, table * 0.97)
+    gold = [quotes["GLD"] for _, quotes in samples[day] if "GLD" in quotes]
+    assert gold == pytest.approx([100, 105, 95, 97])  # after-hours price ignored
+    assert share == 0.25
+
+
+def test_gdelt_titles_are_tidied():
+    assert clean_title("Copper up 1 . 39 % , says U . S . agency : report ( FT ) ") == \
+        "Copper up 1.39%, says U.S. agency: report (FT)"
+    assert clean_title("OPEC + cuts 1 , 000 barrels") == "OPEC + cuts 1,000 barrels"
 
 
 # --- the main test ---
 
-def test_real_skill_is_found(quick):
+def test_real_skill_is_found(fast):
     opens, closes, days = make_market(250)
-    result, _ = evaluate.evaluate(make_scores(opens, days, 0.62), opens, closes, days)
+    result, _, _ = evaluate.evaluate(make_scores(opens, days, 0.62), opens, closes, make_samples(opens, days), days)
     assert result["p_value"] < 0.05
     assert result["hit_rate"] == pytest.approx(0.62, abs=0.05)
 
@@ -150,9 +228,9 @@ def test_a_rising_market_alone_is_not_skill():
     assert np.isnan(evaluate.shift_test(np.full((150, 4), 0.7), returns)[1])
 
 
-def test_little_data_gives_no_conclusion(quick):
+def test_little_data_gives_no_conclusion(fast):
     opens, closes, days = make_market(30)
-    result, _ = evaluate.evaluate(make_scores(opens, days, 1.0), opens, closes, days)
+    result, _, _ = evaluate.evaluate(make_scores(opens, days, 1.0), opens, closes, make_samples(opens, days), days)
     assert "too little data" in result["verdict"]
 
 
@@ -228,23 +306,48 @@ def test_scores_from_another_prompt_are_ignored(services, monkeypatch):
     assert collect.load_scores(conn).empty
 
 
+def test_status_shows_progress_without_changing_anything(services, capsys, monkeypatch):
+    conn = collect.connect()
+    opens, _, _ = make_market(5)
+    monkeypatch.setattr(collect, "load_prices", lambda _: (opens.iloc[:4], None))
+    quick.show_status()
+    collect.collect(conn, list(opens.index[:1]))
+    capsys.readouterr()
+    quick.show_status()
+    out = capsys.readouterr().out
+    assert "33.3%  (4 of 12)" in out and "Copper" in out
+
+
+def test_quick_check_reports_what_is_down(services, capsys, monkeypatch):
+    monkeypatch.setattr(quick, "check_ollama", lambda: True)
+    monkeypatch.setattr(quick, "_yahoo", lambda: "GLD last traded at $1.00")
+    monkeypatch.setattr(quick, "fetch_headlines", services.fetch)
+    monkeypatch.setattr(quick.time, "sleep", lambda _: None)
+    assert quick.quick_check() and "ALL GOOD" in capsys.readouterr().out
+    services.gdelt_down = True
+    assert not quick.quick_check()
+    assert "NOT READY: GDELT" in capsys.readouterr().out
+    assert not collect.DB_PATH.exists()
+
+
 # --- report ---
 
-def test_report_files_and_readme(quick, monkeypatch, tmp_path):
+def test_report_files_and_readme(fast, monkeypatch, tmp_path):
     readme = tmp_path / "README.md"
     readme.write_text("before\n<!-- backtest:start -->\nSTALE\n<!-- backtest:end -->\nafter\n")
     monkeypatch.setattr(report, "README", readme)
     monkeypatch.setattr(report, "RESULTS_DIR", tmp_path / "results")
     opens, closes, days = make_market(100)
-    result, daily = evaluate.evaluate(make_scores(opens, days, 0.5), opens, closes, days)
+    result, daily, trades = evaluate.evaluate(make_scores(opens, days, 0.5), opens, closes, make_samples(opens, days), days)
+    result["hourly_share"] = 0.0
     result["coverage"] = {"planned": 440, "scored": 400, "too_few_headlines": 0,
                           "not_collected": 40, "unparseable_answers": 0}
-    report.write_results(result, daily)
-    report.write_results(result, daily)
+    report.write_results(result, daily, trades)
+    report.write_results(result, daily, trades)
 
     text = readme.read_text()
     assert text.startswith("before\n") and text.endswith("after\n") and "STALE" not in text
     assert text.count("**Result:**") == 1 and "Partial run" in text
     assert {p.name for p in (tmp_path / "results").iterdir()} == {
-        "report.md", "summary.json", "daily_returns.csv", "returns.png"}
+        "report.md", "summary.json", "daily_returns.csv", "trades.csv", "returns.png"}
     json.loads((tmp_path / "results" / "summary.json").read_text())

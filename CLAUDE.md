@@ -106,7 +106,7 @@ New scripts for this phase live in `/signals` (signal generation and position si
 
 ## Historical test
 
-`python -m backtest` (package `/backtest`) tests the live prompt, model and thresholds on past headlines. `settings.py` holds the rules: do not tune them, the prompt or the thresholds to improve the results. Data is cached in `data/backtest.db`; results go to `backtest/results/` and the README block between the `backtest` markers.
+`python -m backtest` (package `/backtest`) tests the live prompt, model and thresholds on past headlines. `replay.py` runs the live modules themselves with the clock, prices and database swapped, so live code must take the time from `clock.now()`. `settings.py` holds the rules: do not tune them, the prompt or the thresholds to improve the results. Data is cached in `data/backtest.db`; results go to `backtest/results/` and the README block between the `backtest` markers.
 
 ## Secrets
 

@@ -25,7 +25,7 @@ Prices come from Yahoo Finance (via `yfinance`). News headlines come from [GDELT
 - Python 3.11 or newer (any modern Python 3 should work)
 - [Ollama](https://ollama.com/) with the model installed: `ollama pull gemma4:e4b`
 - Optional: a free NewsAPI account (see below)
-- Optional: IBKR Trader Workstation, logged in to a paper account
+- Optional, for paper trading at a broker: IBKR Trader Workstation, logged in to a paper account
 - macOS/Linux/Windows terminal access
 
 ## 1. Get a free NewsAPI key (optional)
@@ -122,9 +122,11 @@ The scheduler never asks for approval. Set `AUTO_APPROVE=false` in `.env` to rec
 python signals/performance.py
 ```
 
-This lists every closed trade, the win rate and the P&L, before commissions.
+This lists every closed trade, the win rate and the P&L. Simulated fills include a cost of 0.05% per side.
 
-## 7. Paper trading through IBKR
+## 7. Paper trading through IBKR (optional)
+
+Not needed for simulated trading, which tracks everything in the app. This path has only been tested against a fake TWS server.
 
 1. Start TWS, log in to your **paper** account, and enable the API on port 7497 (Global Configuration > API > Settings, with "Read-Only API" off).
 2. Set `BROKER_MODE=paper` in `.env` and restart the scheduler.
@@ -133,18 +135,18 @@ Paper trading uses its own database (`data/commodiscan_paper.db`), separate from
 
 ## 8. Historical test
 
-Do the LLM's scores predict the next day's price move, and would trading on them have beaten simple alternatives? The rules are fixed in `backtest/settings.py`.
+Do the LLM's scores predict the next day's price move, and would trading on them have beaten simple alternatives? It uses real past headlines, real prices and the real model. The rules are fixed in `backtest/settings.py`.
 
 - **Data:** each US trading day since February 2025, after Gemma 4's January 2025 knowledge cutoff, so the model cannot already know what happened.
-- **No hindsight:** each score uses only headlines GDELT had seen by 09:00 ET. The trade is made at that day's open and measured to the next open.
-- **Main test:** the correlation between score and next-day return, compared with the same scores shifted to the wrong dates.
-- **Trading test:** the long-only strategy against buy-and-hold and 20-day momentum, after costs.
+- **No hindsight:** each score uses only headlines GDELT had seen by 09:00 ET. The trade is made at that day's open or later.
+- **Main test:** the correlation between each score and the return from that day's open to the next, compared with the same scores shifted to the wrong dates.
+- **Trading test:** the live trading code itself is replayed hour by hour from a $10,000 start, with the same sizing, limits, stop-loss, take-profit and cooldown, then compared with buy-and-hold and 20-day momentum, after costs.
 
 ```bash
 caffeinate -i python -m backtest        # macOS; elsewhere drop "caffeinate -i"
 ```
 
-It needs Ollama running and takes hours. It saves as it goes, so stop it with `Ctrl+C` and run the same command to resume. `python -m backtest --report-only` rebuilds the report from what is already saved.
+`python -m backtest --quick` first checks that every service answers, and `python -m backtest --status` in a second terminal shows the progress. The run needs Ollama and takes hours. It saves as it goes, so stop it with `Ctrl+C` and run the same command to resume. `python -m backtest --report-only` rebuilds the report from what is already saved. `python signals/performance.py --replay` lists the trades.
 
 <!-- backtest:start -->
 **Results:** not run yet.
@@ -162,6 +164,7 @@ Broker tests run against a small fake TWS server, so they need no IBKR account.
 
 ```
 commodiscan/
+├── clock.py           # The current time (rewound by the historical replay)
 ├── config.py          # Settings from .env, freshness limits
 ├── run_pipeline.py    # One full run, approving trades by hand
 ├── data/              # SQLite schema and queries

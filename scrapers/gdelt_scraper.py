@@ -1,5 +1,6 @@
 """Headlines from the GDELT DOC 2.0 API: free, no key, and no 24-hour delay."""
 
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -27,6 +28,15 @@ def parse_seendate(value):
     """GDELT's 20261225T143000Z -> 2026-12-25T14:30:00Z, the format NewsAPI uses."""
     parsed = datetime.strptime(value, "%Y%m%dT%H%M%SZ")
     return parsed.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def clean_title(title):
+    """Undo GDELT's spacing around punctuation: 'up 1 . 39 % : report' -> 'up 1.39%: report'."""
+    title = re.sub(r"(?<=\d) ([.,]) (?=\d)", r"\1", title or "")
+    title = re.sub(r"\b([A-Z]) \. (?=[A-Z] \.)", r"\1.", title)
+    title = re.sub(r" +([.,:;?!%)\]])", r"\1", title)
+    title = re.sub(r"([(\[$]) +", r"\1", title)
+    return " ".join(title.split())
 
 
 def fetch_headlines(query, start=None, end=None, max_records=50):
@@ -76,7 +86,7 @@ def main():
 
         for article in articles:
             url = article.get("url")
-            title = (article.get("title") or "").strip()
+            title = clean_title(article.get("title"))
             if not url or not title or headline_exists(url, commodity, title):
                 continue
             try:

@@ -1,11 +1,12 @@
 import json
 import sqlite3
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
+import clock
 import config
 
 # Paper trading gets its own database, so simulated positions and results can never
@@ -170,7 +171,7 @@ def insert_sentiment_result(commodity, ticker, sentiment_dict, headline_count):
                 sentiment_dict["reasoning"],
                 json.dumps(sentiment_dict["key_factors"]),
                 headline_count,
-                datetime.now(timezone.utc).isoformat(),
+                clock.now().isoformat(),
             ),
         )
         return cursor.lastrowid
@@ -359,7 +360,7 @@ def headline_exists(url, commodity, headline):
 def get_last_headlines(commodity, n=10, max_age_hours=None):
     cutoff = ""
     if max_age_hours is not None:
-        oldest = datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
+        oldest = clock.now() - timedelta(hours=max_age_hours)
         cutoff = oldest.strftime("%Y-%m-%dT%H:%M:%SZ")
     with get_connection() as conn:
         rows = conn.execute(

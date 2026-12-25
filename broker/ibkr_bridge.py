@@ -38,6 +38,19 @@ def _ensure_event_loop():
         asyncio.set_event_loop(asyncio.new_event_loop())
 
 
+def latest_market_price(ticker):
+    """The price that simulated trades use."""
+    try:
+        price = yf.Ticker(ticker).fast_info.get("lastPrice")
+    except Exception as e:
+        logger.error(f"Error fetching simulated price for {ticker} from yfinance: {e}")
+        return None
+
+    if price is None:
+        logger.error(f"No price data returned for {ticker} (simulation mode)")
+    return price
+
+
 class IBKRBridge:
     def __init__(self, simulation_mode=None):
         if simulation_mode is None:
@@ -90,17 +103,7 @@ class IBKRBridge:
 
     def get_etf_price(self, ticker):
         if self.simulation_mode:
-            try:
-                fast_info = yf.Ticker(ticker).fast_info
-                price = fast_info.get("lastPrice")
-            except Exception as e:
-                logger.error(f"Error fetching simulated price for {ticker} from yfinance: {e}")
-                return None
-
-            if price is None:
-                logger.error(f"No price data returned for {ticker} (simulation mode)")
-                return None
-            return price
+            return latest_market_price(ticker)
 
         if not self._connected:
             logger.error("Not connected to TWS. Call connect() first.")
@@ -149,6 +152,8 @@ class IBKRBridge:
                 logger.error(f"Simulated order for {ticker} failed: could not fetch price")
                 return None
 
+            cost = config.SIMULATED_COST_PER_SIDE
+            price *= 1 + cost if action == "BUY" else 1 - cost
             self._simulated_order_count += 1
             order_id = f"SIM-{self._simulated_order_count}"
             logger.info(

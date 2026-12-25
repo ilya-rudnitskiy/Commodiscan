@@ -1,10 +1,11 @@
 import logging
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
+import clock
 import config
 from data.database import get_latest_sentiment, init_db, insert_signal
 from scrapers.price_fetcher import TICKERS
@@ -26,7 +27,7 @@ ETF_PROXIES = {
 def _is_fresh(sentiment_result):
     analysed_at = datetime.fromisoformat(sentiment_result["analysed_at"])
     max_age = timedelta(hours=config.MAX_SENTIMENT_AGE_HOURS)
-    return datetime.now(timezone.utc) - analysed_at <= max_age
+    return clock.now() - analysed_at <= max_age
 
 
 def generate_signals():
@@ -106,7 +107,7 @@ def generate_signals():
             "rescaled_confidence": rescaled_confidence,
             "reasoning": sentiment_result["reasoning"],
             "key_factors": sentiment_result["key_factors"],
-            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "generated_at": clock.now().isoformat(),
         }
 
         insert_signal(signal)

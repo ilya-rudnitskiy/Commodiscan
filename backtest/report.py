@@ -1,4 +1,4 @@
-"""Writes the results: report.md, summary.json, daily_returns.csv, a chart and the README block."""
+"""Writes the results: report.md, summary.json, the trades and daily returns, a chart and the README block."""
 
 import json
 import math
@@ -69,12 +69,22 @@ def _partial_note(result):
 
 
 def _strategy_table(result):
-    lines = ["| | Return | Sharpe | Worst drop | Average invested | Entries |",
-             "|---|---|---|---|---|---|"]
+    lines = ["| | Return | Sharpe | Worst drop | Average invested |",
+             "|---|---|---|---|---|"]
     for name, s in result["strategies"].items():
         lines.append(f"| {name} | {pct(s['total_return'], sign=True)} | {num(s['sharpe'])} | "
-                     f"{pct(s['max_drawdown'])} | {pct(s['average_invested'], 0)} | {s['trades']} |")
+                     f"{pct(s['max_drawdown'])} | {pct(s['average_invested'], 0)} |")
     return "\n".join(lines)
+
+
+def _trade_sentence(result):
+    r = result["replay"]
+    exits = ", ".join(f"{n} by {reason.replace('_', '-')}" for reason, n in sorted(r["exits"].items()))
+    return (f"Starting from ${r['starting_capital']:,.0f}, the replay ended with "
+            f"${r['final_value']:,.0f} after {r['closed_trades']} closed trades"
+            f"{f' ({exits})' if exits else ''}: {pct(r['win_rate'])} were profitable, and the "
+            f"average trade made {pct(r['average_trade'], 2, True)}. "
+            f"{r['open_positions']} positions were still open at the end.")
 
 
 def readme_block(result):
@@ -87,7 +97,7 @@ def readme_block(result):
         f"saying \"up\" would have been right {pct(result['always_up_hit_rate'])} of the time. "
         f"Correlation with the next-day return: {num(result['ic'], 3, True)} "
         f"(p = {num(result['p_value'], 3)}).\n\n"
-        f"{_strategy_table(result)}\n\n"
+        f"{_trade_sentence(result)}\n\n{_strategy_table(result)}\n\n"
         "![Cumulative return after costs](backtest/results/returns.png)\n\n"
         "[Full report](backtest/results/report.md)"
     )
@@ -103,9 +113,14 @@ def full_report(result):
     bands = "\n".join(
         f"| {b['band']} | {b['calls']} | {pct(b['mean_confidence'])} | {pct(b['hit_rate'])} |"
         for b in result["calibration"])
-    costs = "\n".join(
-        f"| {name} | " + " | ".join(num(v) for v in by_cost.values()) + " |"
-        for name, by_cost in result["sharpe_by_cost_bps"].items())
+    by_cost = result["sharpe_by_cost"]
+    levels = list(by_cost["CommodiScan"])
+    costs = "\n".join([
+        "| | " + " | ".join(levels) + " |",
+        "|---" * (len(levels) + 1) + "|",
+        *("| " + " | ".join([name, *(num(v[level]) for level in levels)]) + " |"
+          for name, v in by_cost.items()),
+    ])
     return f"""# CommodiScan historical test
 
 {_partial_note(result)}**{result['verdict']}**
@@ -131,14 +146,16 @@ The per-commodity rows are descriptive. Picking the best one afterwards is not e
 
 ## Would trading on them have worked?
 
+The live trading code was replayed hour by hour over the same period: same sizing, limits, stop-loss, take-profit and cooldown. Every trade is in `trades.csv`.
+
+{_trade_sentence(result)}
+
 {_strategy_table(result)}
 
 ![Cumulative return after costs](returns.png)
 
-Sharpe ratio at different costs per side:
+Sharpe ratio at different costs per side (the results use {settings.COST_PER_SIDE:.2%}):
 
-| | 0 bps | 5 bps (used) | 10 bps | 20 bps |
-|---|---|---|---|---|
 {costs}
 
 ## Is confidence a real probability?
@@ -161,9 +178,10 @@ Half-Kelly sizing assumes that a confidence of 0.70 means being right 70% of the
 
 ## Limits
 
-- The strategy is re-decided once a day at the open. The live system checks every 30 minutes and also uses a 5% stop-loss, an 8% take-profit and a 24-hour cooldown, which are not simulated.
-- Every strategy holds at most 15% per commodity, and trades only on days with a score. Idle cash earns nothing.
-- Costs are an assumed {settings.COST_PER_SIDE * 1e4:g} basis points per side. Small accounts can pay more because of minimum commissions.
+- Commodities are scored once a day, before the open. The live system scores them again every 30 minutes, so it can react to news during the day.
+- Prices are sampled once an hour ({pct(result['hourly_share'], 0)} of days; otherwise only at the open and close). The live system checks for exits every 10 minutes.
+- Costs are an assumed {settings.COST_PER_SIDE:.2%} per side, and orders always fill. Idle cash earns nothing.
+- Buy and hold and momentum keep 15% in each commodity they hold, reset daily; only changes in what they hold are charged costs.
 - GDELT may be missing headlines for older dates, and its set of sources differs from NewsAPI's.
 - Prices are for the ETFs, not the commodities themselves.
 """
@@ -177,12 +195,16 @@ def _json_safe(value):
     return None if isinstance(value, float) and math.isnan(value) else value
 
 
-def write_results(result, daily):
+def write_results(result, daily, trades):
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     (RESULTS_DIR / "report.md").write_text(full_report(result), encoding="utf-8")
     (RESULTS_DIR / "summary.json").write_text(
         json.dumps(_json_safe(result), indent=2) + "\n", encoding="utf-8")
     daily.to_csv(RESULTS_DIR / "daily_returns.csv", index_label="day", float_format="%.8f")
+    columns = ["commodity", "etf_ticker", "quantity", "entry_price", "exit_price", "pnl_usd",
+               "pnl_pct", "exit_reason", "opened_at", "closed_at"]
+    pd.DataFrame(trades, columns=columns).to_csv(
+        RESULTS_DIR / "trades.csv", index=False, float_format="%.4f")
     draw_chart(daily, RESULTS_DIR / "returns.png")
 
     readme = README.read_text(encoding="utf-8")

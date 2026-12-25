@@ -1,4 +1,6 @@
-"""Summary of closed and open trades. Run: python signals/performance.py"""
+"""Summary of closed and open trades. Run: python signals/performance.py
+
+Add --replay to see the trades of the last historical replay instead."""
 
 import sys
 from pathlib import Path
@@ -6,6 +8,7 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
 import config
+import data.database as database
 from data.database import get_trades, init_db
 from signals.portfolio import STARTING_CAPITAL, get_portfolio_state
 
@@ -25,12 +28,23 @@ def summarise_trades(trades):
 
 
 def main():
+    label = config.BROKER_MODE
+    if "--replay" in sys.argv:
+        database.DB_PATH = database.DB_PATH.with_name("replay.db")
+        if not database.DB_PATH.exists():
+            raise SystemExit("No replay yet. Run: python -m backtest")
+        label = "historical replay"
+
     init_db()
     trades = get_trades()
     summary = summarise_trades(trades)
     state = get_portfolio_state()
 
-    print(f"Mode: {config.BROKER_MODE}  (all figures before commissions)")
+    costs = (
+        "before commissions" if label == config.PAPER
+        else f"after {config.SIMULATED_COST_PER_SIDE:.2%} costs per side"
+    )
+    print(f"Mode: {label}  (figures {costs})")
     for t in trades:
         print(
             f"  {t['closed_at'][:10]}  {t['commodity']:<14} {t['quantity']:g} {t['etf_ticker']} "
