@@ -29,23 +29,34 @@ def parse_seendate(value):
     return parsed.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def fetch_headlines(query):
+def fetch_headlines(query, start=None, end=None, max_records=50):
+    """Newest headlines first: the last day by default, or those between two UTC datetimes."""
+    if start and end:
+        window = {
+            "startdatetime": start.strftime("%Y%m%d%H%M%S"),
+            "enddatetime": end.strftime("%Y%m%d%H%M%S"),
+        }
+    else:
+        window = {"timespan": "1d"}
+
     response = requests.get(
         GDELT_URL,
         params={
             "query": f"{query} sourcelang:english",
             "mode": "artlist",
             "format": "json",
-            "maxrecords": 50,
-            "timespan": "1d",
+            "maxrecords": max_records,
+            **window,
             "sort": "datedesc",
         },
         timeout=REQUEST_TIMEOUT_SECONDS,
     )
     response.raise_for_status()
-    # GDELT reports query errors and rate limits as plain text, so .json() raises
-    # ValueError for those and the caller logs it.
-    return response.json().get("articles", [])
+    try:
+        return response.json().get("articles", [])
+    except ValueError:
+        # GDELT reports query errors and rate limits as plain text.
+        raise ValueError(f"GDELT said: {response.text.strip()[:200]!r}") from None
 
 
 def main():

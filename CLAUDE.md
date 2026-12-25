@@ -104,6 +104,10 @@ New scripts for this phase live in `/signals` (signal generation and position si
 - Stop-loss: 5%
 - Take-profit: 8%
 
+## Historical test
+
+`python -m backtest` (package `/backtest`) tests the live prompt, model and thresholds on past headlines. `settings.py` holds the rules: do not tune them, the prompt or the thresholds to improve the results. Data is cached in `data/backtest.db`; results go to `backtest/results/` and the README block between the `backtest` markers.
+
 ## Secrets
 
 The NewsAPI key must be loaded from an environment variable (e.g. via a `.env` file, gitignored) — never hardcode API keys in source.

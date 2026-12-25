@@ -6,3 +6,6 @@ newsapi-python
 python-dotenv
 ib_insync
 pytest
+numpy
+pandas
+matplotlib

@@ -131,6 +131,25 @@ This lists every closed trade, the win rate and the P&L, before commissions.
 
 Paper trading uses its own database (`data/commodiscan_paper.db`), separate from simulation. The system refuses to trade if the account is not a paper account, or if TWS holds a different number of shares than it expects. Orders that do not fill within 30 seconds are cancelled. Prices are 15 minutes delayed unless you have a market data subscription, so stops trigger late.
 
+## 8. Historical test
+
+Do the LLM's scores predict the next day's price move, and would trading on them have beaten simple alternatives? The rules are fixed in `backtest/settings.py`.
+
+- **Data:** each US trading day since February 2025, after Gemma 4's January 2025 knowledge cutoff, so the model cannot already know what happened.
+- **No hindsight:** each score uses only headlines GDELT had seen by 09:00 ET. The trade is made at that day's open and measured to the next open.
+- **Main test:** the correlation between score and next-day return, compared with the same scores shifted to the wrong dates.
+- **Trading test:** the long-only strategy against buy-and-hold and 20-day momentum, after costs.
+
+```bash
+caffeinate -i python -m backtest        # macOS; elsewhere drop "caffeinate -i"
+```
+
+It needs Ollama running and takes hours. It saves as it goes, so stop it with `Ctrl+C` and run the same command to resume. `python -m backtest --report-only` rebuilds the report from what is already saved.
+
+<!-- backtest:start -->
+**Results:** not run yet.
+<!-- backtest:end -->
+
 ## Tests
 
 ```bash
@@ -151,6 +170,7 @@ commodiscan/
 ├── signals/           # Signals, sizing, approval, exits, performance
 ├── broker/            # IBKR paper trading and simulated fills
 ├── scheduler/         # Unattended operation
+├── backtest/          # Historical test of the signal
 └── tests/
 ```
 
