@@ -1,7 +1,7 @@
 """The historical test: no hindsight, correct arithmetic, and no edge found in noise."""
 
 import json
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timedelta, timezone
 
 import numpy as np
 import pandas as pd
@@ -251,8 +251,11 @@ class FakeServices:
         self.gdelt_calls += 1
         if self.gdelt_down:
             raise ValueError("GDELT said: 'limit'")
-        return [{"title": f"t{i}", "seendate": end.strftime("%Y%m%dT%H%M%SZ"), "domain": "d"}
-                for i in range(self.titles)]
+        # `titles` headlines at 09:00 ET of each day in the range, newest first.
+        stamps = [collect.headline_window(d.date().isoformat())[1]
+                  for d in pd.date_range(start.date(), end.date())][::-1]
+        return [{"title": f"{t:%d} {i}", "seendate": t.strftime("%Y%m%dT%H%M%SZ"), "domain": "d"}
+                for t in stamps if start < t <= end for i in range(self.titles)][:max_records]
 
     def ask(self, prompt, system_prompt):
         self.llm_calls += 1
@@ -271,7 +274,7 @@ DAYS = ["2025-03-03", "2025-03-04", "2025-03-05"]
 def test_an_interrupted_run_resumes_without_repeating_work(services):
     conn = collect.connect()
     collect.collect(conn, DAYS[1:])
-    assert (services.gdelt_calls, services.llm_calls) == (8, 8)
+    assert (services.gdelt_calls, services.llm_calls) == (4, 8)  # one request per commodity
     services.llm_down = True
     with pytest.raises(collect.CollectionStopped):
         services.titles = 9
@@ -280,6 +283,57 @@ def test_an_interrupted_run_resumes_without_repeating_work(services):
     calls = services.llm_calls
     collect.collect(conn, DAYS)
     assert services.llm_calls == calls + 4
+    assert collect.coverage(conn, DAYS)["scored"] == 12
+
+
+@pytest.mark.parametrize("per_day,limit", [(3, 250), (10, 250), (40, 250), (80, 250), (120, 250), (300, 250)])
+def test_batches_match_one_request_per_day(services, monkeypatch, per_day, limit):
+    """However much news there is, each day gets exactly what its own request would give."""
+    rng = np.random.default_rng(per_day)
+    first = datetime(2025, 2, 20, tzinfo=timezone.utc)
+    stamps = sorted((first + timedelta(seconds=int(s) * 900)
+                     for s in rng.integers(0, 24 * 96, 24 * per_day)), reverse=True)
+    news = [{"title": f"t{i % (len(stamps) * 9 // 10)}", "domain": "d",
+             "seendate": t.strftime("%Y%m%dT%H%M%SZ")} for i, t in enumerate(stamps)]
+    requests_made = []
+
+    def fetch(query, start, end, max_records):
+        requests_made.append(end)
+        if end - start > timedelta(days=4):
+            end += timedelta(days=1)  # as GDELT really does for wide ranges
+        low, high = (t.strftime("%Y%m%dT%H%M%SZ") for t in (start, end))
+        return [a for a in news if low <= a["seendate"] <= high][:max_records]
+
+    monkeypatch.setattr(collect, "fetch_headlines", fetch)
+    conn = collect.connect()
+    days = [d.date().isoformat() for d in pd.bdate_range("2025-02-25", "2025-03-14")]
+    batched = {}
+    source = collect.HeadlineSource()
+    for day in reversed(days):
+        batched[day] = collect._headlines_for(conn, source, "Gold", day, days)
+    batches = len(requests_made)
+    for day in days:
+        start, end = collect.headline_window(day)
+        alone = collect.clean_headlines(fetch("", start, end, limit), start, end)
+        assert [h["published_at"] for h in batched[day]] == [h["published_at"] for h in alone]
+        assert batched[day] == alone
+    assert batches <= len(days) + 2  # at most one wasted request per batch size
+    if per_day <= 10:
+        assert batches <= 2
+
+
+def test_random_refusals_are_ridden_out(services, monkeypatch):
+    monkeypatch.setattr(collect, "RETRY_WAITS_SECONDS", (0,) * 50)
+    answer, rng = services.fetch, np.random.default_rng(0)
+
+    def flaky(*args):
+        if rng.random() < 0.85:
+            raise ValueError("GDELT said: 'Please limit requests'")
+        return answer(*args)
+
+    monkeypatch.setattr(collect, "fetch_headlines", flaky)
+    conn = collect.connect()
+    collect.collect(conn, DAYS)
     assert collect.coverage(conn, DAYS)["scored"] == 12
 
 
@@ -293,7 +347,7 @@ def test_outages_are_not_saved_as_results(services):
 
 def test_days_with_little_news_are_counted_not_scored(services):
     conn = collect.connect()
-    services.titles = 2
+    services.titles = 1  # so three in each 72-hour window
     collect.collect(conn, DAYS)
     found = collect.coverage(conn, DAYS)
     assert (found["too_few_headlines"], found["scored"], services.llm_calls) == (12, 0, 0)

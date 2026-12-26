@@ -29,14 +29,14 @@ def _yahoo():
 def _gdelt():
     end = datetime.now(timezone.utc)
     start = end - timedelta(hours=config.MAX_HEADLINE_AGE_HOURS)
-    for wait in (10, 20, None):
+    for wait in (*[10] * 11, None):
         try:
             articles = fetch_headlines(collect.QUERIES["Gold"], start, end, settings.GDELT_MAX_RECORDS)
             return collect.clean_headlines(articles, start, end)
         except (requests.exceptions.RequestException, ValueError) as e:
             if wait is None:
                 raise
-            print(f"  GDELT is busy or slow, trying again in {wait}s ({str(e)[:60]}...)", flush=True)
+            print(f"  GDELT is busy or slow, trying again in {wait}s", flush=True)
             time.sleep(wait)
 
 

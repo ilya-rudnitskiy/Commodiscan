@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
@@ -31,8 +32,11 @@ from signals.signal_generator import ETF_PROXIES
 DB_PATH = Path(__file__).resolve().parent.parent / "data" / "backtest.db"
 EASTERN = ZoneInfo("America/New_York")
 QUERIES = dict(SEARCH_TERMS.values())  # commodity -> GDELT query
-RETRY_WAITS_SECONDS = (20, 60, 300)
-MAX_SECONDS_BETWEEN_REQUESTS = 20
+# GDELT refuses requests at random, whatever the pace, and often accepts the same one
+# moments later. So retry steadily for a few minutes, then once a minute for half an hour.
+RETRY_WAITS_SECONDS = (6,) * 30 + (60,) * 30
+REFUSALS_BETWEEN_MESSAGES = 6
+BATCH_DAYS = (30, 7, 1)  # days per request, shrunk for commodities with a lot of news
 MAX_CONSECUTIVE_FAILURES = 5
 
 
@@ -219,46 +223,106 @@ def clean_headlines(articles, start, end):
     return kept[:HEADLINE_LIMIT]
 
 
+def split_by_day(articles, days, requested_from):
+    """Share one answer (newest first) among the days it fully covers.
+
+    GDELT cuts an answer off at GDELT_MAX_RECORDS. After that, a day only counts as covered
+    if the answer reaches back past its whole window, or already holds the HEADLINE_LIMIT
+    newest headlines for it. Either way each day gets what a request of its own would give.
+
+    For wide date ranges GDELT also adds up to a day of articles after the requested end.
+    clean_headlines drops them, but with a lot of news they can fill the whole answer, in
+    which case no day is covered.
+    """
+    reaches_back_to = requested_from.strftime("%Y%m%dT%H%M%SZ")
+    if len(articles) >= settings.GDELT_MAX_RECORDS:
+        # Cut off: some articles with the oldest timestamp may be missing, so stop after it.
+        reaches_back_to = min(a.get("seendate") or "9" for a in articles) + "+"
+    found = {}
+    for day in sorted(days, reverse=True):
+        start, end = headline_window(day)
+        headlines = clean_headlines(articles, start, end)
+        if (
+            start.strftime("%Y%m%dT%H%M%SZ") >= reaches_back_to
+            or len(headlines) == HEADLINE_LIMIT
+            and re.sub("[-:]", "", headlines[-1]["published_at"]) >= reaches_back_to
+        ):
+            found[day] = headlines
+        else:
+            break
+    return found
+
+
 class HeadlineSource:
     def __init__(self):
         self._last_request = 0.0
-        self._spacing = SECONDS_BETWEEN_REQUESTS
+        self._batch = {}  # commodity -> position in BATCH_DAYS
 
-    def get(self, commodity, day):
-        start, end = headline_window(day)
+    def get(self, commodity, days):
+        """Headlines for the newest of `days`, and for as many earlier ones as one request covers."""
+        newest = max(days)
+        while True:
+            size = BATCH_DAYS[self._batch.get(commodity, 0)]
+            earliest = datetime.fromisoformat(newest) - timedelta(days=size)
+            batch = [d for d in days if datetime.fromisoformat(d) > earliest]
+            start, end = headline_window(min(batch))[0], headline_window(newest)[1]
+            articles = self._request(commodity, start, end)
+            if articles is None:
+                return {}
+            found = split_by_day(articles, days, start)
+            shrinkable = size != BATCH_DAYS[-1]
+            if len(found) == 1 and len(batch) > 1 and shrinkable:
+                # Too much news for this range: a shorter one avoids GDELT's extra day.
+                self._batch[commodity] = self._batch.get(commodity, 0) + 1
+            if found:
+                print(f"  GDELT: {commodity} headlines for {len(found)} day(s) up to {newest}",
+                      flush=True)
+                return found
+            if not shrinkable:
+                print(f"  {commodity} {newest}: GDELT's answer did not cover the day", flush=True)
+                return {}
+            self._batch[commodity] = self._batch.get(commodity, 0) + 1
+
+    def _request(self, commodity, start, end):
+        """The raw articles, newest first, or None if GDELT keeps refusing."""
+        refusals = 0
         for wait in (*RETRY_WAITS_SECONDS, None):
-            pause = self._spacing - (time.monotonic() - self._last_request)
+            pause = SECONDS_BETWEEN_REQUESTS - (time.monotonic() - self._last_request)
             time.sleep(max(0.0, pause))
             try:
-                articles = fetch_headlines(
-                    QUERIES[commodity], start, end, settings.GDELT_MAX_RECORDS
-                )
-                return clean_headlines(articles, start, end)
+                return fetch_headlines(QUERIES[commodity], start, end, settings.GDELT_MAX_RECORDS)
             except (requests.exceptions.RequestException, ValueError) as e:
                 error = e
             finally:
                 self._last_request = time.monotonic()
-            # GDELT often refuses requests even at its stated limit, so slow down.
-            self._spacing = min(self._spacing + 2, MAX_SECONDS_BETWEEN_REQUESTS)
+            refusals += 1
+            if refusals % REFUSALS_BETWEEN_MESSAGES == 0:
+                print(f"  GDELT has refused {refusals} times (normal), still trying...", flush=True)
             if wait is not None:
-                print(f"  GDELT is busy, waiting {wait}s before trying again...", flush=True)
                 time.sleep(wait)
-        print(f"  {commodity} {day}: no answer from GDELT ({error})")
+        print(f"  {commodity} {end:%Y-%m-%d}: no answer from GDELT ({error})", flush=True)
         return None
 
 
-def _headlines_for(conn, source, commodity, day):
-    key = (commodity, day, headline_version(commodity))
-    row = conn.execute(
-        "SELECT headlines FROM headlines WHERE commodity = ? AND day = ? AND version = ?", key
-    ).fetchone()
-    if row:
-        return json.loads(row[0])
-    headlines = source.get(commodity, day)
-    if headlines is not None:
+def _headlines_for(conn, source, commodity, day, days):
+    version = headline_version(commodity)
+    saved = {
+        d: headlines
+        for d, headlines in conn.execute(
+            "SELECT day, headlines FROM headlines WHERE commodity = ? AND version = ?",
+            (commodity, version),
+        )
+    }
+    if day not in saved:
+        # Days are scored newest first, so this one and the earlier ones are still needed.
+        found = source.get(commodity, [d for d in days if d <= day and d not in saved])
         with conn:
-            conn.execute("INSERT INTO headlines VALUES (?, ?, ?, ?)", (*key, json.dumps(headlines)))
-    return headlines
+            conn.executemany(
+                "INSERT INTO headlines VALUES (?, ?, ?, ?)",
+                [(commodity, d, version, json.dumps(h)) for d, h in found.items()],
+            )
+        return found.get(day)
+    return json.loads(saved[day])
 
 
 def _score(commodity, headlines):
@@ -287,7 +351,7 @@ def collect(conn, days):
             ).fetchone():
                 continue
 
-            headlines = _headlines_for(conn, source, commodity, day)
+            headlines = _headlines_for(conn, source, commodity, day, days)
             if headlines is not None and len(headlines) < MIN_HEADLINES:
                 failures = 0
                 continue  # the live system would not score this day either

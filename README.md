@@ -146,7 +146,7 @@ Do the LLM's scores predict the next day's price move, and would trading on them
 caffeinate -i python -m backtest        # macOS; elsewhere drop "caffeinate -i"
 ```
 
-`python -m backtest --quick` first checks that every service answers, and `python -m backtest --status` in a second terminal shows the progress. The run needs Ollama and takes hours. It saves as it goes, so stop it with `Ctrl+C` and run the same command to resume. `python -m backtest --report-only` rebuilds the report from what is already saved. `python signals/performance.py --replay` lists the trades.
+`python -m backtest --quick` first checks that every service answers, and `python -m backtest --status` in a second terminal shows the progress. The run needs Ollama and can take most of a day, because GDELT refuses many requests at random. It saves as it goes, so stop it with `Ctrl+C` and run the same command to resume. `python -m backtest --report-only` rebuilds the report from what is already saved. `python signals/performance.py --replay` lists the trades.
 
 <!-- backtest:start -->
 **Results:** not run yet.

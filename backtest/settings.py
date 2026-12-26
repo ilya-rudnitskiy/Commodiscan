@@ -15,7 +15,7 @@ START_DATE = date(2025, 2, 1)
 # at the earliest. The score's own test measures from that open to the next day's.
 DECISION_TIME_ET = time(9, 0)
 
-GDELT_MAX_RECORDS = 75
+GDELT_MAX_RECORDS = 250  # the most GDELT returns for one request
 
 # Both alternatives hold 15% per commodity, the live system's limit (signals/sizer.py), and
 # every strategy pays the live simulation's cost for each dollar bought or sold.
