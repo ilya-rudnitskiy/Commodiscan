@@ -143,7 +143,7 @@ Do the LLM's scores predict the next day's price move, and would trading on them
 - **Trading test:** the live trading code itself is replayed hour by hour from a $10,000 start, with the same sizing, limits, stop-loss, take-profit and cooldown, then compared with buy-and-hold and 20-day momentum, after costs.
 
 ```bash
-caffeinate -i python -m backtest        # macOS; elsewhere drop "caffeinate -i"
+python -m backtest
 ```
 
 `python -m backtest --quick` first checks that every service answers, and `python -m backtest --status` in a second terminal shows the progress. The run needs Ollama and can take most of a day, because GDELT refuses many requests at random. It saves as it goes, so stop it with `Ctrl+C` and run the same command to resume. `python -m backtest --report-only` rebuilds the report from what is already saved. `python signals/performance.py --replay` lists the trades.

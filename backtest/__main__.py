@@ -1,8 +1,14 @@
 """Run the historical test: python -m backtest"""
 
 import argparse
+import fcntl
+import os
+import shutil
+import signal
+import subprocess
 
 from backtest.collect import (
+    DB_PATH,
     CollectionStopped,
     collect,
     connect,
@@ -17,6 +23,23 @@ from backtest.evaluate import evaluate
 from backtest.quick import quick_check, show_status
 from backtest.report import RESULTS_DIR, write_results
 from llm.validate import check_ollama
+
+
+def prepare_long_run():
+    """One run at a time, no sleeping, and a Ctrl+C that always works. Returns the lock."""
+    lock = open(DB_PATH.with_suffix(".lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit("A backtest is already running. Stop it first, or watch it with --status.")
+
+    # Let Ctrl+C end the program at once, even if it is stuck in a network call or was
+    # started by something that ignores it. Every result is saved in one step, so this is safe.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+    if shutil.which("caffeinate"):  # macOS: stay awake for as long as this program runs
+        subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())], start_new_session=True)
+    return lock
 
 
 def main():
@@ -37,6 +60,7 @@ def main():
         show_status()
         return
 
+    lock = None if args.report_only else prepare_long_run()  # held until the program ends
     if not args.report_only and not check_ollama():
         raise SystemExit(1)
 
@@ -55,9 +79,6 @@ def main():
             print(f"\nStopped early: {e}.\nRerun the same command to resume.")
             if args.check:
                 raise SystemExit(1)
-        except KeyboardInterrupt:
-            print("\nStopped. Rerun the same command to resume.")
-            raise SystemExit(130)
         if args.check:
             found = coverage(conn, chosen)
             print("Coverage:", found)

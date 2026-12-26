@@ -35,7 +35,8 @@ QUERIES = dict(SEARCH_TERMS.values())  # commodity -> GDELT query
 # GDELT refuses requests at random, whatever the pace, and often accepts the same one
 # moments later. So retry steadily for a few minutes, then once a minute for half an hour.
 RETRY_WAITS_SECONDS = (6,) * 30 + (60,) * 30
-REFUSALS_BETWEEN_MESSAGES = 6
+REFUSALS_BETWEEN_MESSAGES = 3
+OLLAMA_TIMEOUT_SECONDS = 240  # loading the model can take minutes when memory is short
 BATCH_DAYS = (30, 7, 1)  # days per request, shrunk for commodities with a lot of news
 MAX_CONSECUTIVE_FAILURES = 5
 
@@ -286,6 +287,7 @@ class HeadlineSource:
     def _request(self, commodity, start, end):
         """The raw articles, newest first, or None if GDELT keeps refusing."""
         refusals = 0
+        print(f"  Asking GDELT for {commodity} headlines up to {end:%Y-%m-%d}...", flush=True)
         for wait in (*RETRY_WAITS_SECONDS, None):
             pause = SECONDS_BETWEEN_REQUESTS - (time.monotonic() - self._last_request)
             time.sleep(max(0.0, pause))
@@ -327,8 +329,8 @@ def _headlines_for(conn, source, commodity, day, days):
 
 def _score(commodity, headlines):
     system_prompt, user_prompt = build_commodity_prompt(commodity, headlines)
-    for _ in range(2):  # the first call can time out while Ollama loads the model
-        raw = query_ollama(user_prompt, system_prompt)
+    for _ in range(2):
+        raw = query_ollama(user_prompt, system_prompt, timeout=OLLAMA_TIMEOUT_SECONDS)
         if raw is not None:
             return parse_llm_response(raw, commodity)
     return None
@@ -343,7 +345,7 @@ def collect(conn, days):
     done_now = 0
 
     for number, day in enumerate(sorted(days, reverse=True), start=1):
-        new = []
+        new = 0
         for commodity in QUERIES:
             key = (commodity, day, score_version(commodity))
             if conn.execute(
@@ -365,7 +367,8 @@ def collect(conn, days):
                 continue
 
             failures = 0
-            new.append(f"{commodity} {result['sentiment']} {result['confidence']:.2f}")
+            new += 1
+            print(f"  {day} {commodity}: {result['sentiment']} {result['confidence']:.2f}", flush=True)
             with conn:
                 conn.execute(
                     "INSERT INTO scores VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -375,8 +378,7 @@ def collect(conn, days):
         if new:
             done_now += 1
             left = (time.monotonic() - started) / done_now * (len(days) - number) / 3600
-            print(f"  [{number}/{len(days)}, about {left:.1f}h left] {day}: {', '.join(new)}",
-                  flush=True)
+            print(f"[{number}/{len(days)} days, about {left:.1f}h left]", flush=True)
 
 
 def load_scores(conn):

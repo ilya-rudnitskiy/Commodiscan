@@ -3,9 +3,10 @@ import requests
 OLLAMA_URL = "http://localhost:11434/api/chat"
 MODEL = "gemma4:e4b"
 TIMEOUT_SECONDS = 30
+KEEP_MODEL_LOADED = "30m"  # Ollama's default of 5 minutes means slow reloads between scores
 
 
-def query_ollama(prompt, system_prompt):
+def query_ollama(prompt, system_prompt, timeout=TIMEOUT_SECONDS):
     payload = {
         "model": MODEL,
         "messages": [
@@ -13,11 +14,12 @@ def query_ollama(prompt, system_prompt):
             {"role": "user", "content": prompt},
         ],
         "stream": False,
+        "keep_alive": KEEP_MODEL_LOADED,
         "options": {"temperature": 0.0},
     }
 
     try:
-        response = requests.post(OLLAMA_URL, json=payload, timeout=TIMEOUT_SECONDS)
+        response = requests.post(OLLAMA_URL, json=payload, timeout=timeout)
     except requests.exceptions.ConnectionError:
         print(
             "Could not connect to Ollama at localhost:11434. "
@@ -26,7 +28,7 @@ def query_ollama(prompt, system_prompt):
         return None
     except requests.exceptions.Timeout:
         print(
-            f"Ollama request timed out after {TIMEOUT_SECONDS} seconds. "
+            f"Ollama request timed out after {timeout} seconds. "
             "The model may be overloaded or your machine may be too slow to run it. "
             "Try again, or switch to a smaller/faster model."
         )

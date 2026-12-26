@@ -257,7 +257,7 @@ class FakeServices:
         return [{"title": f"{t:%d} {i}", "seendate": t.strftime("%Y%m%dT%H%M%SZ"), "domain": "d"}
                 for t in stamps if start < t <= end for i in range(self.titles)][:max_records]
 
-    def ask(self, prompt, system_prompt):
+    def ask(self, prompt, system_prompt, timeout):
         self.llm_calls += 1
         return None if self.llm_down else json.dumps(
             {"sentiment": "bullish", "confidence": 0.7, "reasoning": "r", "key_factors": ["k"]})
