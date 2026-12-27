@@ -149,7 +149,23 @@ python -m backtest
 `python -m backtest --quick` first checks that every service answers, and `python -m backtest --status` in a second terminal shows the progress. The run needs Ollama and can take most of a day, because GDELT refuses many requests at random. It saves as it goes, so stop it with `Ctrl+C` and run the same command to resume. `python -m backtest --report-only` rebuilds the report from what is already saved. `python signals/performance.py --replay` lists the trades.
 
 <!-- backtest:start -->
-**Results:** not run yet.
+> **Partial run:** 1 of 1,904 planned commodity-days are not collected yet, so these numbers can change.
+
+**Result:** There is no reliable evidence that the scores predict next-day moves.
+
+1,741 scores over 457 trading days, 2025-02-03 to 2026-12-23. Bullish and bearish calls were right 52.4% of the time (95% interval 49.7% to 55.0%); always saying "up" would have been right 53.5% of the time. Correlation with the next-day return: +0.036 (p = 0.060).
+
+Starting from $10,000, the replay ended with $12,141 after 178 closed trades (96 by stop-loss, 82 by take-profit): 46.1% were profitable, and the average trade made +0.87%. 3 positions were still open at the end.
+
+| | Return | Sharpe | Worst drop | Average invested |
+|---|---|---|---|---|
+| CommodiScan | +21.4% | 1.01 | -10.1% | 43% |
+| Buy and hold | +22.3% | 0.84 | -11.6% | 60% |
+| Momentum | +14.1% | 0.72 | -7.4% | 32% |
+
+![Cumulative return after costs](backtest/results/returns.png)
+
+[Full report](backtest/results/report.md)
 <!-- backtest:end -->
 
 ## Tests

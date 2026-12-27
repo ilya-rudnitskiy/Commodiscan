@@ -1,0 +1,137 @@
+{
+  "first_day": "2025-02-03",
+  "last_day": "2026-12-23",
+  "days": 457,
+  "scores": 1741,
+  "ic": 0.03550383075303175,
+  "p_value": 0.05982905982905983,
+  "ic_interval": [
+    -0.017732859682555207,
+    0.08568458542548353
+  ],
+  "hit_rate": 0.5242857142857142,
+  "calls": 1400,
+  "hit_rate_interval": [
+    0.49745971244090254,
+    0.5496469038172993
+  ],
+  "always_up_hit_rate": 0.535,
+  "sentiment_counts": {
+    "bullish": 1055,
+    "bearish": 352,
+    "neutral": 334
+  },
+  "by_commodity": {
+    "WTI Crude Oil": {
+      "scores": 455,
+      "ic": 0.04986418768892002,
+      "hit_rate": 0.5418848167539267
+    },
+    "Natural Gas": {
+      "scores": 428,
+      "ic": -0.016732784138069317,
+      "hit_rate": 0.4955223880597015
+    },
+    "Gold": {
+      "scores": 444,
+      "ic": 0.1089144470449429,
+      "hit_rate": 0.5304347826086957
+    },
+    "Copper": {
+      "scores": 414,
+      "ic": -0.005005842836452447,
+      "hit_rate": 0.5266272189349113
+    }
+  },
+  "calibration": [
+    {
+      "band": "0.0-0.6",
+      "calls": 1,
+      "hit_rate": 0.0,
+      "mean_confidence": 0.55
+    },
+    {
+      "band": "0.6-0.7",
+      "calls": 25,
+      "hit_rate": 0.52,
+      "mean_confidence": 0.6476
+    },
+    {
+      "band": "0.7-0.8",
+      "calls": 602,
+      "hit_rate": 0.4850498338870432,
+      "mean_confidence": 0.7490863787375415
+    },
+    {
+      "band": "0.8-1.0",
+      "calls": 772,
+      "hit_rate": 0.555699481865285,
+      "mean_confidence": 0.8558937823834195
+    }
+  ],
+  "strategies": {
+    "CommodiScan": {
+      "total_return": 0.21411320336817896,
+      "volatility": 0.10748165047811022,
+      "sharpe": 1.0093954644031335,
+      "max_drawdown": -0.10112285382060171,
+      "average_invested": 0.4340397297764358
+    },
+    "Buy and hold": {
+      "total_return": 0.2232214015325169,
+      "volatility": 0.13812379399862132,
+      "sharpe": 0.8414409835309717,
+      "max_drawdown": -0.11569737589939688,
+      "average_invested": 0.5999999999999998
+    },
+    "Momentum": {
+      "total_return": 0.14092472412100876,
+      "volatility": 0.10500681992830065,
+      "sharpe": 0.7172953989798749,
+      "max_drawdown": -0.07411983219275098,
+      "average_invested": 0.3233193277310924
+    }
+  },
+  "sharpe_by_cost": {
+    "CommodiScan": {
+      "0.00%": 1.082617783410729,
+      "0.05%": 1.0093954644031335,
+      "0.10%": 0.9387640574877182,
+      "0.20%": 0.5039492754110448
+    },
+    "Buy and hold": {
+      "0.00%": 0.8426431786224127,
+      "0.05%": 0.8414409835309717,
+      "0.10%": 0.8402368427952499,
+      "0.20%": 0.8378227635846148
+    },
+    "Momentum": {
+      "0.00%": 0.7901684718542716,
+      "0.05%": 0.7172953989798749,
+      "0.10%": 0.64437241561473,
+      "0.20%": 0.498418038167721
+    }
+  },
+  "replay": {
+    "starting_capital": 10000.0,
+    "final_value": 12141.132033681812,
+    "closed_trades": 178,
+    "open_positions": 3,
+    "win_rate": 0.4606741573033708,
+    "average_trade": 0.008723307432052475,
+    "exits": {
+      "take_profit": 82,
+      "stop_loss": 96
+    },
+    "average_invested": 0.4340397297764358
+  },
+  "verdict": "There is no reliable evidence that the scores predict next-day moves.",
+  "hourly_share": 0.9226305609284333,
+  "coverage": {
+    "planned": 1904,
+    "scored": 1741,
+    "too_few_headlines": 162,
+    "not_collected": 1,
+    "unparseable_answers": 38
+  }
+}
