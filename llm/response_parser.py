@@ -6,6 +6,8 @@ logger = logging.getLogger(__name__)
 
 VALID_SENTIMENTS = {"bullish", "bearish", "neutral"}
 
+MAX_KEY_FACTORS = 3
+
 DEFAULT_RESPONSE = {
     "sentiment": "neutral",
     "confidence": 0.0,
@@ -55,12 +57,11 @@ def parse_llm_response(raw_response, commodity_name):
     if not isinstance(reasoning, str) or not reasoning.strip():
         errors.append(f"invalid reasoning: {reasoning!r}")
 
-    if (
-        not isinstance(key_factors, list)
-        or not (1 <= len(key_factors) <= 3)
-        or not all(isinstance(f, str) and f.strip() for f in key_factors)
-    ):
-        errors.append(f"invalid key_factors: {key_factors!r}")
+    # Key factors are only shown to people, never used to trade. A list that is too long,
+    # empty or odd is tidied up instead of costing us the sentiment.
+    if not isinstance(key_factors, list):
+        key_factors = []
+    key_factors = [f.strip() for f in key_factors if isinstance(f, str) and f.strip()]
 
     if errors:
         logger.warning(
@@ -73,5 +74,5 @@ def parse_llm_response(raw_response, commodity_name):
         "sentiment": sentiment,
         "confidence": float(confidence),
         "reasoning": reasoning.strip(),
-        "key_factors": [f.strip() for f in key_factors],
+        "key_factors": key_factors[:MAX_KEY_FACTORS],
     }

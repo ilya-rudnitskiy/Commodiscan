@@ -339,6 +339,10 @@ def _score(commodity, headlines):
 def collect(conn, days):
     """Score every commodity on every day, newest first. Raises CollectionStopped if a
     service keeps failing; whatever was collected until then is kept."""
+    # Give answers that could not be read another chance: the parser may have improved.
+    with conn:
+        conn.execute("DELETE FROM scores WHERE reasoning = 'Parse error'")
+
     source = HeadlineSource()
     failures = 0
     started = time.monotonic()

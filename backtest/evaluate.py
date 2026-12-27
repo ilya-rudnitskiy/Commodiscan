@@ -183,7 +183,8 @@ def evaluate(scores, opens, closes, samples, days):
     # The cost used for the results goes last, so that replay.db keeps those trades.
     daily = pd.DataFrame(index=days)
     others = [c for c in settings.COSTS_TO_COMPARE if c != settings.COST_PER_SIDE]
-    for cost in (*others, settings.COST_PER_SIDE):
+    for number, cost in enumerate((*others, settings.COST_PER_SIDE), start=1):
+        print(f"  Replay {number} of {len(others) + 1} (costs of {cost:.2%} per side)", flush=True)
         live, statistics, trades = replay(scores, opens, samples, days, cost)
         runs = {"CommodiScan": (live, statistics["average_invested"])}
         for name, weights in tables["weights"].items():

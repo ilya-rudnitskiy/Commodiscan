@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import sys
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
 
@@ -18,10 +19,20 @@ DB_NAMES = {
 DB_PATH = Path(__file__).parent / DB_NAMES[config.BROKER_MODE]
 
 
+@contextmanager
 def get_connection():
+    """A connection that commits on success, rolls back on an error, and is always closed.
+
+    sqlite3's own `with` does not close it. Left open, connections add up until the system
+    refuses to open more files (256 on macOS), which stops any long-running program.
+    """
     conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        conn.row_factory = sqlite3.Row
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 def init_db():

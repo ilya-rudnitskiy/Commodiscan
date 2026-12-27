@@ -11,7 +11,7 @@ import clock
 import config
 import data.database as database
 from backtest import collect, evaluate, quick, replay, report, settings
-from scrapers.gdelt_scraper import clean_title
+from scrapers.gdelt_scraper import clean_title, parse_json
 from signals.signal_generator import ETF_PROXIES
 
 COMMODITIES = list(ETF_PROXIES)
@@ -358,6 +358,44 @@ def test_scores_from_another_prompt_are_ignored(services, monkeypatch):
     collect.collect(conn, DAYS)
     monkeypatch.setattr(collect, "SYSTEM_PROMPT", "a different prompt")
     assert collect.load_scores(conn).empty
+
+
+def test_gdelt_answers_with_broken_json_are_still_read():
+    good = r'{"articles": [{"title": "A \"quoted\" caf\u00e9 \\ C:\\dir", "url": "u"}]}'
+    assert parse_json(good) == json.loads(good)
+    broken = r'{"articles": [{"title": "Oil \up 3\% \"now\" C:\\dir' + "\t\x01" + '"}]}'
+    with pytest.raises(ValueError):
+        json.loads(broken)
+    assert parse_json(broken)["articles"][0]["title"] == 'Oil \\up 3\\% "now" C:\\dir\t\x01'
+    # The headline that made all of GDELT's oil news for 5 May 2025 unreadable.
+    real = r'{"articles": [{"title": "Crude Oil Price Drops Below \ $60 , Sparking Concerns"}]}'
+    title = parse_json(real)["articles"][0]["title"]
+    assert clean_title(title) == "Crude Oil Price Drops Below $60, Sparking Concerns"
+    with pytest.raises(ValueError):
+        parse_json("Please limit requests to one every 5 seconds")
+
+
+def test_unreadable_answers_are_scored_again(services, monkeypatch):
+    conn = collect.connect()
+    monkeypatch.setattr(collect, "query_ollama", lambda *args, **kwargs: "nonsense")
+    collect.collect(conn, DAYS)
+    assert collect.coverage(conn, DAYS)["unparseable_answers"] == 12
+    monkeypatch.setattr(collect, "query_ollama", services.ask)
+    calls = services.gdelt_calls
+    collect.collect(conn, DAYS)
+    found = collect.coverage(conn, DAYS)
+    assert (found["scored"], found["unparseable_answers"]) == (12, 0)
+    assert services.gdelt_calls == calls  # the saved headlines were reused
+
+
+def test_replay_does_not_leave_files_open(tmp_path):
+    resource = pytest.importorskip("resource")
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (64, hard))
+    try:
+        run_replay(tmp_path, [(100, 101, 102)] * 40, ["bullish"] * 40)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 def test_status_shows_progress_without_changing_anything(services, capsys, monkeypatch):

@@ -8,6 +8,7 @@ up in data/replay.db exactly as live ones would.
 
 import contextlib
 import io
+import sys
 from collections import Counter
 from datetime import datetime, timezone
 from unittest.mock import patch
@@ -57,6 +58,7 @@ def replay(scores, opens, samples, days, cost_per_side, db_path=REPLAY_DB):
     prices = {}
     by_day = {day: group for day, group in scores.groupby("day")}
     values, invested = [], []
+    screen = sys.stdout  # the live code prints a lot; only progress is shown
 
     def value_at_open(day):
         state = get_portfolio_state()
@@ -73,7 +75,9 @@ def replay(scores, opens, samples, days, cost_per_side, db_path=REPLAY_DB):
         contextlib.redirect_stdout(io.StringIO()),
     ):
         database.init_db()
-        for day in days:
+        for number, day in enumerate(days, start=1):
+            if number % 50 == 0 or number == len(days):
+                print(f"\r    day {number} of {len(days)}", end="", file=screen, flush=True)
             values.append(value_at_open(day))
 
             now["time"] = _utc(day, settings.DECISION_TIME_ET)
@@ -97,6 +101,7 @@ def replay(scores, opens, samples, days, cost_per_side, db_path=REPLAY_DB):
         trades = database.get_trades()
         still_open = len(get_portfolio_state()["positions"])
 
+    print()
     returns = pd.Series(values).pct_change().iloc[1:].to_numpy()
     wins = sum(t["pnl_usd"] > 0 for t in trades)
     statistics = {

@@ -1,5 +1,6 @@
 """Headlines from the GDELT DOC 2.0 API: free, no key, and no 24-hour delay."""
 
+import json
 import re
 import sys
 import time
@@ -32,11 +33,25 @@ def parse_seendate(value):
 
 def clean_title(title):
     """Undo GDELT's spacing around punctuation: 'up 1 . 39 % : report' -> 'up 1.39%: report'."""
-    title = re.sub(r"(?<=\d) ([.,]) (?=\d)", r"\1", title or "")
+    title = re.sub(r"(?<=\d) ([.,]) (?=\d)", r"\1", (title or "").replace("\\", " "))
     title = re.sub(r"\b([A-Z]) \. (?=[A-Z] \.)", r"\1.", title)
     title = re.sub(r" +([.,:;?!%)\]])", r"\1", title)
     title = re.sub(r"([(\[$]) +", r"\1", title)
     return " ".join(title.split())
+
+
+def parse_json(text):
+    """GDELT copies some titles in unescaped, which makes the whole answer invalid JSON."""
+    try:
+        return json.loads(text, strict=False)  # allows raw tabs and other control characters
+    except ValueError:
+        # Keep valid escapes as they are and double every other backslash.
+        fixed = re.sub(
+            r'\\(["\\/bfnrt]|u[0-9a-fA-F]{4})?',
+            lambda m: m.group(0) if m.group(1) else r"\\",
+            text,
+        )
+        return json.loads(fixed, strict=False)
 
 
 def fetch_headlines(query, start=None, end=None, max_records=50):
@@ -63,7 +78,7 @@ def fetch_headlines(query, start=None, end=None, max_records=50):
     )
     response.raise_for_status()
     try:
-        return response.json().get("articles", [])
+        return parse_json(response.text).get("articles", [])
     except ValueError:
         # GDELT reports query errors and rate limits as plain text.
         raise ValueError(f"GDELT said: {response.text.strip()[:200]!r}") from None

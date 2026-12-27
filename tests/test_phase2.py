@@ -40,6 +40,16 @@ class TestResponseParser(unittest.TestCase):
             },
         )
 
+    def test_key_factors_never_cost_us_the_sentiment(self):
+        for factors, kept in (
+            (["a", "b", "c", "d"], ["a", "b", "c"]), ([], []), (None, []), (["a", 5, " "], ["a"]),
+        ):
+            raw = json.dumps({"sentiment": "bullish", "confidence": 0.85, "reasoning": "r",
+                              "key_factors": factors})
+            result = parse_llm_response(raw, "Natural Gas")
+            self.assertEqual((result["sentiment"], result["confidence"]), ("bullish", 0.85))
+            self.assertEqual(result["key_factors"], kept)
+
     def test_malformed_json_returns_neutral_default(self):
         raw = "{sentiment: bullish, confidence: 0.9"
         result = parse_llm_response(raw, "Gold")
